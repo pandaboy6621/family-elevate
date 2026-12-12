@@ -39,7 +39,8 @@ you tap **Approve** and confirm with Face ID or Touch ID, wherever you are.
   itself: press Submit (a reason is optional), wait, and the program starts once you approve.
   No password typed by anyone. Or use **Start Menu → Request Admin Access** for a timed grant.
 - **Approve with a passkey.** Face ID / Touch ID on your iPhone or Mac (WebAuthn, ES256 platform
-  passkeys). A Discord message brings you the link; Discord itself can never approve anything.
+  passkeys). A Discord message or an [ntfy](https://ntfy.sh) push brings you the link; neither can ever
+  approve anything.
 - **The PC checks your signature itself.** Every PC pins your passkeys' public keys at install and
   verifies each approval's passkey signature, bound to that exact request, PC and duration. Even a
   compromised server can't grant admin.
@@ -91,7 +92,8 @@ cd family-elevate-server && ./setup.sh
 ```
 
 `setup.sh` asks for your host name and Discord webhook, then starts the server behind Caddy with
-automatic HTTPS (or behind your existing Traefik).
+automatic HTTPS (or behind your existing Traefik). To get iPhone/Android push through your own
+ntfy server instead of (or as well as) Discord, see [ntfy notifications](deploy/DEPLOY.md#ntfy-notifications).
 
 **2. Register your passkey** at `https://<your host>/enroll` from home, with the enroll token.
 
@@ -121,7 +123,7 @@ That's it: the next time something needs admin on that PC, you get a notificatio
   register a passkey.
 - The UAC tile only loads inside the UAC prompt (never on the sign-in or lock screen), and reads
   the stored admin account only after a verified approval for the request it sent.
-- Everything is audited on the server and in the Windows event log, and announced on Discord.
+- Everything is audited on the server and in the Windows event log, and announced on Discord and/or ntfy.
 
 Limitations worth knowing: the UAC tile DLL isn't code-signed, so Windows Smart App Control may
 block it (the Start Menu flow still works); and an administrator, even a temporary one, can
@@ -142,7 +144,7 @@ docs/              guide, how it works, screenshots
 ```bash
 cd server
 npm install
-npm test        # vitest: API, WebAuthn with a software authenticator, Discord, reports
+npm test        # vitest: API, WebAuthn with a software authenticator, Discord, ntfy, reports
 npm run dev
 ```
 

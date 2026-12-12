@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { buildApp } from "./app.js";
 import { openDb } from "./db.js";
 import { DiscordNotifier, isDiscordWebhookUrl } from "./discord.js";
+import { NtfyNotifier, ntfyConfigFromEnv } from "./ntfy.js";
 import { expireStale } from "./requests.js";
 import { checkOverdueReports } from "./reports.js";
 
@@ -45,17 +46,25 @@ const app = buildApp({
   },
 });
 
+// Notification channels: Discord, ntfy, both or neither. Neither can approve anything.
 const webhookUrl = process.env.DISCORD_WEBHOOK_URL?.trim();
-let notifier: DiscordNotifier | undefined;
-if (!webhookUrl) {
-  app.log.warn("DISCORD_WEBHOOK_URL not set: requests will not be announced");
-} else if (!isDiscordWebhookUrl(webhookUrl)) {
+const ntfy = ntfyConfigFromEnv(process.env);
+if (webhookUrl && !isDiscordWebhookUrl(webhookUrl)) {
   // Don't print the value: it may be a real URL with a typo, token included.
   console.error("DISCORD_WEBHOOK_URL is not a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)");
   process.exit(1);
-} else {
-  notifier = new DiscordNotifier({ db, webhookUrl, origin, log: app.log }).start();
 }
+if (ntfy.error) {
+  console.error(ntfy.error);
+  process.exit(1);
+}
+const notifiers: { stop(): void; idle(): Promise<void> }[] = [];
+if (webhookUrl) notifiers.push(new DiscordNotifier({ db, webhookUrl, origin, log: app.log }).start());
+if (ntfy.config) {
+  notifiers.push(new NtfyNotifier({ db, config: ntfy.config, origin, log: app.log }).start());
+  if (!ntfy.config.token) app.log.warn("NTFY_TOKEN not set: publishing to ntfy without authentication");
+}
+if (!notifiers.length) app.log.warn("Neither DISCORD_WEBHOOK_URL nor NTFY_URL is set: requests will not be announced");
 
 const sweep = setInterval(() => {
   try {
@@ -69,8 +78,8 @@ const sweep = setInterval(() => {
 async function shutdown() {
   clearInterval(sweep);
   await app.close();
-  notifier?.stop();
-  await Promise.race([notifier?.idle(), new Promise((r) => setTimeout(r, 5000))]);
+  for (const n of notifiers) n.stop();
+  await Promise.race([Promise.all(notifiers.map((n) => n.idle())), new Promise((r) => setTimeout(r, 5000))]);
   db.close();
   process.exit(0);
 }

@@ -105,6 +105,17 @@ opens the page, which needs a passkey. Mentions are disabled and request text is
 Failed webhook calls are retried once and recorded as `notify.failed` in the audit log; the
 webhook URL is never logged.
 
+## ntfy
+
+Set `NTFY_URL`, optionally `NTFY_TOPIC` (default `elevate`) and `NTFY_TOKEN` (sent as a Bearer
+token, never logged); see [DEPLOY.md](../deploy/DEPLOY.md#ntfy-notifications). Discord, ntfy,
+both or neither may be configured. A new request is published at priority 5 with a click URL and
+one `view` action, both opening `/r/<id>`. There is no `http` action: like Discord, ntfy can't
+approve anything. ntfy can't edit a message, so the outcome is published with the same
+`sequence_id` (`r-<id>`), which replaces the notification on clients that support updates;
+removal alerts use `r-<id>-check`. Request text is sent as plain text (no markdown) with control
+and bidi-override characters removed and lengths capped.
+
 ## Security design
 
 ### Device request signing

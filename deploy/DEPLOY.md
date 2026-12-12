@@ -5,7 +5,8 @@ arm64, so a Raspberry Pi or NAS works) with a SQLite database. You need:
 
 - an always-on Linux box with Docker and the Compose plugin;
 - a host name you control, e.g. `elevate.example.com`. Passkeys are bound to it, so pick it once;
-- a Discord channel webhook (optional but recommended: it's how you hear about requests).
+- a Discord channel webhook and/or an [ntfy](https://ntfy.sh) topic (optional but recommended:
+  it's how you hear about requests). See [ntfy notifications](#ntfy-notifications).
 
 ## Option A: the server bundle (recommended)
 
@@ -110,3 +111,35 @@ In the bundle folder: set `ELEVATE_TAG` in `.env` to the new version (or `latest
   `X-Forwarded-*`. It only affects which IP the audit log records.
 - Back up `data/` (SQLite + WAL). Losing it means adding every PC and passkey again.
 - The container runs read-only, as uid 1000, with all capabilities dropped.
+
+## ntfy notifications
+
+Instead of Discord, or as well as it, the server can publish to an [ntfy](https://ntfy.sh)
+topic (for example your own ntfy server). Add to `.env` and restart:
+
+```ini
+NTFY_URL=https://ntfy.example.com    # server address only, https (http only for localhost)
+NTFY_TOPIC=elevate                   # optional, default "elevate"
+NTFY_TOKEN=tk_...                    # access token with write access to the topic
+```
+
+On a server with `auth-default-access: deny-all`, create a publisher token for it, e.g.
+`ntfy token add --label=elevate elevate-bot` and `ntfy access elevate-bot elevate write-only`.
+The token is a secret: it is never logged or written to the audit log.
+
+What you get:
+
+- **New request:** urgent priority (5), title like "Mum's laptop wants admin for 30 min", with the
+  user, duration and reason. Tapping it (or the **Approve / Deny** button, under a long-press on
+  iOS) opens the approval page, where Face ID / Touch ID is still required. There is deliberately
+  no approve/deny button that acts directly: a notification can never approve anything.
+- **Outcome** (approved, denied, expired): default priority, published with the same sequence ID
+  (`r-<request id>`) so clients that support ntfy notification updates replace the pending
+  notification instead of adding another. A clean removal report refreshes it at low priority.
+- **After the grant:** removal not reported in time, changes during the grant, or a sign-in that
+  can still approve admin prompts: high priority (4) under its own sequence ID, replaced when a
+  late report arrives.
+- **Accounts changed** (passkeys, users, PCs, settings): high priority (4).
+
+If both `DISCORD_WEBHOOK_URL` and `NTFY_URL` are set, both get every notification. A failed
+publish is retried once and then recorded as `notify.failed` (channel `ntfy`) in the audit log.

@@ -6,7 +6,7 @@ services:
     image: ghcr.io/pandaboy6621/family-elevate-server:${ELEVATE_TAG:-latest}
     container_name: elevate
     restart: unless-stopped
-    env_file: .env          # DOMAIN, DISCORD_WEBHOOK_URL, ENROLL_TOKEN
+    env_file: .env          # DOMAIN, DISCORD_WEBHOOK_URL / NTFY_*, ENROLL_TOKEN
     environment:
       RP_ID: ${DOMAIN:?set DOMAIN in .env}
       ORIGIN: https://${DOMAIN}
