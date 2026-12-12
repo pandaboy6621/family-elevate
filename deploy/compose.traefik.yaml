@@ -1,0 +1,47 @@
+# Variant for an existing Traefik:  docker compose -f compose.traefik.yaml up -d
+# Example stack behind Traefik (external Docker network "proxy"). Change the Traefik
+# entrypoint/middlewares and the home network ranges to match your setup.
+services:
+  elevate:
+    image: ghcr.io/pandaboy6621/family-elevate-server:${ELEVATE_TAG:-latest}
+    container_name: elevate
+    restart: unless-stopped
+    env_file: .env          # DOMAIN, DISCORD_WEBHOOK_URL, ENROLL_TOKEN
+    environment:
+      RP_ID: ${DOMAIN:?set DOMAIN in .env}
+      ORIGIN: https://${DOMAIN}
+      DB_PATH: /data/elevate.db
+      # Subnet of the "proxy" network (docker network inspect proxy), so only Traefik may set
+      # X-Forwarded-*. Traefik replaces any client-sent values.
+      TRUST_PROXY: ${TRUST_PROXY:-172.16.0.0/12}
+    volumes:
+      - ./data:/data         # SQLite DB; must be writable by uid 1000
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.services.elevate.loadbalancer.server.port=3000
+      # External: approval page + device API, everything except /enroll
+      - traefik.http.routers.elevate-ext.entrypoints=https
+      - traefik.http.routers.elevate-ext.rule=Host(`${DOMAIN:?set DOMAIN in .env}`) && !PathPrefix(`/enroll`)
+      - traefik.http.routers.elevate-ext.tls=true
+      - traefik.http.routers.elevate-ext.middlewares=default-headers@file
+      - traefik.http.routers.elevate-ext.service=elevate
+      # Account page: same host (WebAuthn is bound to it), home network / VPN sources only
+      - traefik.http.routers.elevate-enroll.entrypoints=https
+      - traefik.http.routers.elevate-enroll.rule=Host(`${DOMAIN:?set DOMAIN in .env}`) && PathPrefix(`/enroll`)
+      - traefik.http.routers.elevate-enroll.tls=true
+      - traefik.http.routers.elevate-enroll.middlewares=default-headers@file,elevate-lan-only
+      - traefik.http.routers.elevate-enroll.service=elevate
+      - traefik.http.middlewares.elevate-lan-only.ipallowlist.sourcerange=192.168.0.0/16,10.0.0.0/8
+networks:
+  proxy:
+    external: true

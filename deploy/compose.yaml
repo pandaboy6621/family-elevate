@@ -1,0 +1,48 @@
+# Family Elevate: server + Caddy (automatic HTTPS from Let's Encrypt). Needs ports 80 and 443
+# reachable from the internet for DOMAIN. Fill in .env (or run ./setup.sh), then:
+#   docker compose up -d
+# Already run Traefik? Use traefik/compose.yaml instead.
+services:
+  elevate:
+    image: ghcr.io/pandaboy6621/family-elevate-server:${ELEVATE_TAG:-latest}
+    container_name: elevate
+    restart: unless-stopped
+    env_file: .env          # DOMAIN, DISCORD_WEBHOOK_URL, ENROLL_TOKEN
+    environment:
+      RP_ID: ${DOMAIN:?set DOMAIN in .env}
+      ORIGIN: https://${DOMAIN}
+      DB_PATH: /data/elevate.db
+      # Only Caddy can reach this container (no published port), so trust its X-Forwarded-For.
+      TRUST_PROXY: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    volumes:
+      - ./data:/data        # SQLite DB; must be writable by uid 1000
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: elevate-caddy
+    restart: unless-stopped
+    depends_on:
+      - elevate
+    environment:
+      DOMAIN: ${DOMAIN}
+      # Networks allowed to open the account page (/enroll). Add your VPN range if you use one.
+      HOME_NETWORKS: ${HOME_NETWORKS:-private_ranges}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-data:
+  caddy-config:

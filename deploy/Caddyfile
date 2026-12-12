@@ -1,0 +1,19 @@
+# Family Elevate behind Caddy. DOMAIN and HOME_NETWORKS come from compose.yaml / .env.
+{$DOMAIN} {
+	encode gzip
+
+	# The account page (users, passkeys, PCs) only answers from home or VPN addresses.
+	@enroll_outside {
+		path /enroll /enroll/*
+		not remote_ip {$HOME_NETWORKS}
+	}
+	respond @enroll_outside "Forbidden" 403
+
+	reverse_proxy elevate:3000
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+}

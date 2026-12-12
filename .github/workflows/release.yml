@@ -1,0 +1,137 @@
+name: release
+
+# Push a tag like v1.0.0 to publish: tests, the UAC tile DLL, the Windows agent zip, a versioned
+# server image (ghcr.io/<owner>/family-elevate-server:1.0.0, :1.0, :1) and the GitHub release.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unit tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\windows\tests\unit.ps1
+      - name: Build the UAC prompt tile
+        shell: powershell
+        run: .\windows\credprov\build.ps1
+      - name: Package the Windows agent
+        shell: powershell
+        run: |
+          $v = '${{ github.ref_name }}'
+          $out = Join-Path $env:RUNNER_TEMP "FamilyElevate-agent-$v"
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Get-ChildItem windows -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.vbs' } | Copy-Item -Destination $out
+          Copy-Item windows\credprov\bin\FamilyElevateCP.dll $out
+          Compress-Archive -Path "$out\*" -DestinationPath "FamilyElevate-agent-$v.zip"
+          Copy-Item windows\credprov\bin\FamilyElevateCP.dll .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            FamilyElevate-agent-*.zip
+            FamilyElevateCP.dll
+          if-no-files-found: error
+
+  image:
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+      - run: cp dist/FamilyElevateCP.dll windows/credprov/bin/
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/family-elevate-server
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: server
+          build-contexts: agent=windows
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha
+
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          v="${TAG#v}"
+          # Server bundle: everything needed to run the server, pinned to this release.
+          b="family-elevate-server"
+          mkdir -p "$b"
+          cp deploy/compose.yaml deploy/compose.traefik.yaml deploy/Caddyfile deploy/setup.sh deploy/DEPLOY.md "$b/"
+          sed "s|^ELEVATE_TAG=.*|ELEVATE_TAG=${v}|" deploy/.env.example > "$b/.env.example"
+          cp LICENSE "$b/"
+          chmod +x "$b/setup.sh"
+          zip -qr "dist/${b}.zip" "$b"
+          tar -czf "dist/${b}.tar.gz" "$b"
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          notes="docs/releases/${TAG}.md"
+          {
+            if [ -f "$notes" ]; then cat "$notes"; echo; fi
+            echo "## Install"
+            echo
+            echo "**Server** (any Linux box with Docker, amd64 or arm64): download \`family-elevate-server.tar.gz\`, unpack it and run \`./setup.sh\`."
+            echo "It asks for your host name and Discord webhook and starts the server with automatic HTTPS (Caddy), or behind your existing Traefik."
+            echo "Image: \`ghcr.io/${GITHUB_REPOSITORY_OWNER}/family-elevate-server:${v}\`. Full guide: [DEPLOY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/deploy/DEPLOY.md)."
+            echo
+            echo "**Windows PCs** get the agent from your server: on the account page, Family PCs > Add a PC, then run the downloaded installer as an administrator."
+            echo "The agent zip below is the same agent, for manual installs."
+          } > body.md
+          gh release create "$TAG" dist/* --title "Family Elevate ${TAG}" --notes-file body.md --verify-tag

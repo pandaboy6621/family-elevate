@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+data/
+.DS_Store
+
+# Built credential provider (CI builds it; see windows/credprov/build.ps1)
+windows/credprov/bin/*
+!windows/credprov/bin/.gitkeep
