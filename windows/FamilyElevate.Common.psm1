@@ -836,7 +836,7 @@ function Get-FECredentialProviderDll {
 # copied password stops working soon after.
 $script:UacEntropy = [Text.Encoding]::UTF8.GetBytes('FamilyElevate UAC account v1')
 $script:UacAccountName = 'FamilyElevateAdmin'
-$script:UacAccountMark = 'Family Elevate: finishes approved admin prompts. Password managed automatically.'
+$script:UacAccountMark = 'Family Elevate UAC prompt account (managed)'
 $script:HiddenUsersKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
 
 function New-FERandomPassword {
