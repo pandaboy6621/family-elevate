@@ -45,7 +45,7 @@ export function approvalPage(ctx: ApprovalContext, nowMs: number): string {
   <dt>Computer</dt><dd>${esc(ctx.device.name)}</dd>
   <dt>User</dt><dd>${esc(r.windows_user)}</dd>
   <dt>Reason</dt><dd class="reason">${reason}</dd>
-  <dt>Asked for</dt><dd>${once ? "One action: approving finishes the admin prompt on the PC as its admin account" : `${esc(r.requested_minutes)} minutes`}</dd>
+  <dt>Asked for</dt><dd>${once ? "One action: approving finishes the admin prompt on the PC" : `${esc(r.requested_minutes)} minutes`}</dd>
   <dt>Requested</dt><dd><time data-ts="${r.created_at}">${new Date(r.created_at * 1000).toISOString()}</time></dd>
 </dl>`;
 

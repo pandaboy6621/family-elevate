@@ -20,11 +20,9 @@ param(
     [string]$Passkeys,
     [switch]$ResetProtectedAdmins,
     [switch]$SkipSelfTest,
-    [switch]$NoUacTile,     # don't add the "Request admin approval" tile to the UAC prompt
-    # The local admin account an approved UAC prompt finishes as (e.g. a parent's). Asked for when
-    # not given and none is stored yet; kept on re-install.
-    [string]$UacAccount,
-    [Security.SecureString]$UacPassword
+    # Don't add the "Request admin approval" tile to the UAC prompt (and remove the hidden
+    # FamilyElevateAdmin account it uses, if an earlier install made it).
+    [switch]$NoUacTile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -215,35 +213,20 @@ if (Test-Path -LiteralPath $ui) {
 
 if ($NoUacTile) {
     if (Get-FECredentialProviderDll) { Step 'Removing the UAC prompt tile (-NoUacTile)'; Unregister-FECredentialProvider }
+    Remove-FEUacAccount
 } elseif (Test-Path -LiteralPath $cpDll) {
-    $canAsk = -not [Console]::IsInputRedirected
-    if (-not $UacAccount -and -not (Test-Path -LiteralPath $Paths.UacAccount) -and $canAsk) {
-        Write-Host ''
-        Write-Host 'The UAC prompt tile finishes an approved admin prompt as an administrator account on this PC,'
-        Write-Host 'so the family member never types a password. Its password is stored encrypted, readable only by'
-        Write-Host 'SYSTEM and Administrators.'
-        $UacAccount = Read-Host 'Admin account to use (for example Dad; press Enter to skip the tile)'
-    }
-    if ($UacAccount) {
-        for ($try = 1; ; $try++) {
-            $pw = if ($UacPassword) { $UacPassword } else { Read-Host "Password for $UacAccount" -AsSecureString }
-            try {
-                $n = Set-FEUacAccount -User $UacAccount -Password $pw
-                Write-Host "      OK: the UAC prompt will finish as $n" -ForegroundColor Green
-                break
-            } catch {
-                if ($UacPassword) { throw "UAC prompt admin account: $($_.Exception.Message)" }
-                Write-Warning $_.Exception.Message
-                if ($try -ge 3 -or -not $canAsk) { break }
-            }
-        }
-    }
-    if (Test-Path -LiteralPath $Paths.UacAccount) {
+    # Approved prompts finish as a hidden admin account only Family Elevate uses, with a random
+    # password nobody knows (replacing any account stored by an older version, e.g. a parent's).
+    Step 'Setting up the FamilyElevateAdmin account for the UAC prompt'
+    try {
+        $n = Initialize-FEUacAccount
+        Write-Host "      OK: approved UAC prompts finish as $n (hidden, random password, changed after each use)" -ForegroundColor Green
         Step 'Adding "Request admin approval" to the UAC prompt'
         Register-FECredentialProvider -DllPath $cpDll
-    } else {
+    } catch {
         if (Get-FECredentialProviderDll) { Unregister-FECredentialProvider }
-        Write-Warning 'No admin account set for the UAC prompt tile, so it was not added. Add it later with set-uac-account.ps1 in the install folder.'
+        Remove-Item -LiteralPath $Paths.UacAccount -Force -ErrorAction SilentlyContinue
+        Write-Warning "The UAC prompt tile was not added: $($_.Exception.Message). The Start Menu shortcut still works."
     }
 } else {
     Write-Warning 'FamilyElevateCP.dll not found: the UAC prompt tile was not installed (the Start Menu shortcut still works).'

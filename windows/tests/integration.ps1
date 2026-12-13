@@ -43,15 +43,26 @@ if (Get-LocalUser -Name fe-test -ErrorAction SilentlyContinue) { Remove-LocalUse
 New-LocalUser -Name fe-test -Password $sec -PasswordNeverExpires -AccountNeverExpires | Out-Null
 Add-LocalGroupMember -SID 'S-1-5-32-545' -Member fe-test
 $cred = New-Object Management.Automation.PSCredential ("$env:COMPUTERNAME\fe-test", $sec)
-# The PC's own admin account the UAC prompt tile finishes as (a parent's, on a real PC).
-$adminPw = 'Fa!' + [guid]::NewGuid().ToString('N') + 'b2'
-$adminSec = ConvertTo-SecureString $adminPw -AsPlainText -Force
-if (Get-LocalUser -Name fe-admin -ErrorAction SilentlyContinue) { Remove-LocalUser -Name fe-admin }
-New-LocalUser -Name fe-admin -Password $adminSec -PasswordNeverExpires -AccountNeverExpires | Out-Null
-Add-LocalGroupMember -SID 'S-1-5-32-544' -Member fe-admin
+# The UAC prompt tile's own account, made by install.ps1 (left over only if a run crashed).
+if (Get-LocalUser -Name FamilyElevateAdmin -ErrorAction SilentlyContinue) { Remove-LocalUser -Name FamilyElevateAdmin }
 $testSid = ConvertTo-FESid "$env:COMPUTERNAME\fe-test"
 $adminBefore = @(Get-FEAdminMemberSids)
 Write-Host "Test user SID $testSid; admins before: $($adminBefore -join ', ')"
+
+function Get-StoredUacSecret {
+    # What the tile would read: COMPUTER, user and password (the test runs as an administrator).
+    Add-Type -AssemblyName System.Security
+    $b = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($Paths.UacAccount),
+        [Text.Encoding]::UTF8.GetBytes('FamilyElevate UAC account v1'), [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    $p = [Text.Encoding]::Unicode.GetString($b).Split("`n")
+    [pscustomobject]@{ Domain = $p[0]; User = $p[1]; Password = $p[2] }
+}
+function Test-LocalPassword([string]$u, [string]$p) {
+    Add-Type -AssemblyName System.DirectoryServices.AccountManagement
+    $c = New-Object DirectoryServices.AccountManagement.PrincipalContext ([DirectoryServices.AccountManagement.ContextType]::Machine)
+    try { $c.ValidateCredentials($u, $p) } finally { $c.Dispose() }
+}
+function Get-AgentState { Read-FEJson $Paths.State }
 
 function As-User([string]$script, [string[]]$a) {
     $args2 = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot $script)) + $a
@@ -103,18 +114,24 @@ function WaitForRequest([string]$afterId) {
 try {
     # ------------------------------------------------------------ install
 
-    # Wrong password and a non-admin account are refused before anything is stored.
-    $bad = $null
-    try { & (Join-Path $win 'install.ps1') -ServerUrl $ServerUrl -DeviceId $DeviceId -DeviceSecret $DeviceSecret -Passkeys $Passkeys -UacAccount fe-admin -UacPassword (ConvertTo-SecureString 'wrong-password-1' -AsPlainText -Force) } catch { $bad = $_.Exception.Message }
-    Assert ($bad -like '*password is not right*') "wrong admin password refused at install ($bad)"
-    $bad = $null
-    try { Set-FEUacAccount -User fe-test -Password $sec | Out-Null } catch { $bad = $_.Exception.Message }
-    Assert ($bad -like '*not an administrator*') 'a standard account is refused as the UAC prompt account'
-    & (Join-Path $win 'install.ps1') -ServerUrl $ServerUrl -DeviceId $DeviceId -DeviceSecret $DeviceSecret -Passkeys $Passkeys -UacAccount fe-admin -UacPassword $adminSec
-    Assert ((Get-FEUacAccountName) -eq "$env:COMPUTERNAME\fe-admin") 'UAC prompt admin account stored'
+    # Short delay before the post-approval password change, so the test can watch it happen.
+    New-Item -Path 'HKLM:\SOFTWARE\FamilyElevate' -Force | Out-Null
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name RotateAfterOnceSeconds -Value 20 -Type DWord
+    & (Join-Path $win 'install.ps1') -ServerUrl $ServerUrl -DeviceId $DeviceId -DeviceSecret $DeviceSecret -Passkeys $Passkeys
+    $fa = Get-LocalUser -Name FamilyElevateAdmin -ErrorAction SilentlyContinue
+    Assert ($fa -and $fa.Enabled -and (Test-FEIsAdmin $fa.SID.Value)) 'FamilyElevateAdmin created as an enabled administrator'
+    Assert ($fa.PasswordExpires -eq $null -and -not $fa.UserMayChangePassword) 'its password never expires and only the agent changes it'
+    $hidden = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -ErrorAction SilentlyContinue).FamilyElevateAdmin
+    Assert ($hidden -eq 0) 'FamilyElevateAdmin hidden from the sign-in screen'
+    Assert ((Get-FEUacAccountName) -eq "$env:COMPUTERNAME\FamilyElevateAdmin") 'UAC prompt account stored'
     $ua = (Get-Acl $Paths.UacAccount).Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
-    Assert ((@($ua) | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }).Count -eq 0) 'stored admin account readable only by SYSTEM + Administrators'
-    Assert (-not ([IO.File]::ReadAllText($Paths.UacAccount) -match [regex]::Escape($adminPw))) 'admin password not stored in plain text'
+    Assert ((@($ua) | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }).Count -eq 0) 'stored account readable only by SYSTEM + Administrators'
+    $s0 = Get-StoredUacSecret
+    Assert ($s0.Password.Length -ge 40 -and (Test-LocalPassword FamilyElevateAdmin $s0.Password)) 'stored password is long, random and works'
+    Assert (-not ([Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($Paths.UacAccount)) -match [regex]::Escape($s0.Password))) 'password not stored in plain text'
+    $readOk = $true
+    try { As-User 'read-file.ps1' @($Paths.UacAccount) } catch { $readOk = $false }
+    Assert (-not $readOk) 'a standard user cannot read the stored account'
     $task = Get-ScheduledTask -TaskName 'FamilyElevate Agent'
     Assert ($task.State -eq 'Running') 'agent task running after install'
     Assert ($task.Principal.UserId -match 'SYSTEM|S-1-5-18') 'task runs as SYSTEM'
@@ -266,7 +283,12 @@ try {
     New-LocalUser -Name fe-sneaky -NoPassword | Out-Null
     Add-LocalGroupMember -SID 'S-1-5-32-544' -Member fe-sneaky
 
+    # The first daily change happens right after install; after it, note the password in use.
+    Assert (Wait-Until { [long](Get-AgentState).uac_rotated_utc -gt 0 } 20) 'agent manages the FamilyElevateAdmin password'
+    $sGrant = Get-StoredUacSecret
     Assert (Wait-Until { -not (Test-FEIsAdmin $testSid) } 80) 'removed by the running agent after 1 minute'
+    Assert (Wait-Until { (Get-StoredUacSecret).Password -ne $sGrant.Password } 30) 'FamilyElevateAdmin password changed when the grant ended'
+    Assert (-not (Test-LocalPassword FamilyElevateAdmin $sGrant.Password)) 'a password read during the grant no longer works'
     Assert (Wait-Until { @(Get-FEElevatedProcesses -Sid $testSid).Count -eq 0 } 15) 'elevated program closed at expiry'
     Assert ($null -ne (Get-Process -Id $plain.Id -ErrorAction SilentlyContinue)) 'standard program left running'
     Assert (Wait-Until { (Status $s5.Ref).state -eq 'removed' } 15) 'status: removed (loop)'
@@ -300,7 +322,7 @@ try {
     # ------------------------------------------------------------ 5b. UAC prompt tile
 
     # fecptest.exe stands in for the UAC prompt (consent.exe): the tile only loads there, or in
-    # the harness when CpTestMode is set. It finishes approved prompts as fe-admin (stored at install).
+    # the harness when CpTestMode is set. It finishes approved prompts as FamilyElevateAdmin.
     $cpDll = Join-Path $Paths.Install 'FamilyElevateCP.dll'
     $harness = Join-Path $work 'fecptest.exe'
     Copy-Item -LiteralPath (Join-Path $win 'credprov\bin\fecptest.exe') -Destination $harness -Force
@@ -314,9 +336,12 @@ try {
     $g = Gate
     Write-Host "Gate (test mode off): $($g | ConvertTo-Json -Compress)"
     Assert ($g.credui -eq $E_NOTIMPL -and $g.logon -eq $E_NOTIMPL) 'tile stays off outside the UAC prompt'
-    New-Item -Path 'HKLM:\SOFTWARE\FamilyElevate' -Force | Out-Null
+    if (-not (Test-Path 'HKLM:\SOFTWARE\FamilyElevate')) { New-Item -Path 'HKLM:\SOFTWARE\FamilyElevate' -Force | Out-Null }
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name CpTestMode -Value 1 -Type DWord
-    # The harness runs as fe-test, who can't read the real file; give it a copy (test mode only).
+    # The harness runs as fe-test, who can't read the real file; give it a copy (test mode only),
+    # once no password change is due.
+    Assert (Wait-Until { [long](Get-AgentState).uac_rotate_utc -eq 0 } 60) 'no password change pending'
+    $sTile = Get-StoredUacSecret
     $credCopy = Join-Path $work 'uac-account.bin'
     Copy-Item -LiteralPath $Paths.UacAccount -Destination $credCopy -Force
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name CpTestCredFile -Value $credCopy -Type String
@@ -333,7 +358,7 @@ try {
 
     function TileFlow([string]$reason) {
         $out = Join-Path $work "flow-$([guid]::NewGuid().ToString('N')).json"
-        $a = @('flow', "`"$cpDll`"", "`"$out`"", "`"$reason`"", $adminPw, '120')
+        $a = @('flow', "`"$cpDll`"", "`"$out`"", "`"$reason`"", "`"$($sTile.Password)`"", '120')
         $p = Start-Process -FilePath $harness -ArgumentList $a -Credential $cred -WorkingDirectory $env:SystemRoot -PassThru -WindowStyle Hidden
         $null = $p.Handle   # without a cached handle, ExitCode stays empty for a -Credential process
         [pscustomobject]@{ Process = $p; Out = $out }
@@ -356,12 +381,18 @@ try {
     Assert ($j.edit_while_waiting -ne '0x00000000' -and $j.again_text -like 'Still waiting*') 'no edits or second submit while waiting'
     Assert ($j.changed -and $j.autologon_after -and $j.default_after -eq 0 -and $j.selected_autologon) 'approved: tile continues by itself'
     Assert ($j.final_resp -eq 2 -and $j.final_clsid -and $j.message_type -eq 2) 'approved: hands Windows a finished credential'
-    Assert ($j.user -eq 'fe-admin' -and $j.domain -eq $env:COMPUTERNAME -and $j.password_matches) 'credential is the stored admin account'
+    Assert ($j.user -eq 'FamilyElevateAdmin' -and $j.domain -eq $env:COMPUTERNAME -and $j.password_matches) 'credential is FamilyElevateAdmin'
     Assert ($j.logon_ok -and $j.token_has_admins) 'that credential signs in as an administrator'
     Assert ($j.second_resp -eq 0) 'one action: no second credential without a new approval'
     Assert (-not (Test-FEIsAdmin $testSid)) 'fe-test was never added to Administrators'
     $rep7 = Report $r7.id
     Assert ($rep7 -and $rep7.outcome -eq 'one_action') "one action reported ($(if ($rep7) { $rep7.outcome }))"
+    Assert (Wait-Until { (Get-StoredUacSecret).Password -ne $sTile.Password } 60) 'FamilyElevateAdmin password changed after the one action'
+    Assert (-not (Test-LocalPassword FamilyElevateAdmin $sTile.Password)) 'the used password no longer works'
+    Assert (Test-LocalPassword FamilyElevateAdmin (Get-StoredUacSecret).Password) 'the new stored password works'
+    # The next prompt uses the new one.
+    $sTile = Get-StoredUacSecret
+    Copy-Item -LiteralPath $Paths.UacAccount -Destination $credCopy -Force
 
     $t2 = TileFlow ''
     try { $r8 = WaitForRequest $r7.id } catch { try { TileResult $t2 | Out-Null } catch { }; throw }
@@ -390,6 +421,9 @@ try {
     Assert (-not (Test-Path $Paths.Install)) 'Program Files folder removed'
     Assert (-not (Get-FECredentialProviderDll)) 'UAC prompt tile unregistered'
     Assert (-not (Test-Path 'HKLM:\SOFTWARE\FamilyElevate')) 'settings key removed'
+    Assert (-not (Get-LocalUser -Name FamilyElevateAdmin -ErrorAction SilentlyContinue)) 'FamilyElevateAdmin removed'
+    $hidden = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -ErrorAction SilentlyContinue
+    Assert (-not ($hidden -and $hidden.PSObject.Properties.Name -contains 'FamilyElevateAdmin')) 'sign-in screen entry removed'
 } catch {
     Write-Host "ERROR: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Red
     $script:fails++
@@ -404,7 +438,7 @@ try {
         Remove-LocalUser -Name fe-sneaky
     }
     Remove-LocalUser -Name fe-test -ErrorAction SilentlyContinue
-    Remove-LocalUser -Name fe-admin -ErrorAction SilentlyContinue
+    Remove-LocalUser -Name FamilyElevateAdmin -ErrorAction SilentlyContinue
 }
 
 if ($script:fails) { Write-Host "$script:fails failure(s)" -ForegroundColor Red; exit 1 }

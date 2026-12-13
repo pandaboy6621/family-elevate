@@ -311,5 +311,14 @@ $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSS
 Assert ($LASTEXITCODE -eq 0 -and ($out -join ' ') -like '*self-test OK*') "RequestAdmin.ps1 builds its window ($($out -join ' '))"
 Remove-Item -LiteralPath $tmp -Recurse -Force
 
+# ---- UAC account password generator
+$pws = @(1..200 | ForEach-Object { New-FERandomPassword })
+Assert (@($pws | Where-Object { $_.Length -ne 40 }).Count -eq 0) 'random password is 40 characters'
+Assert (@($pws | Select-Object -Unique).Count -eq 200) 'random passwords differ'
+Assert (@($pws | Where-Object { $_ -cnotmatch '[A-Z]' -or $_ -cnotmatch '[a-z]' -or $_ -notmatch '[0-9]' -or $_ -notmatch '[^A-Za-z0-9]' }).Count -eq 0) 'every class present (meets complexity rules)'
+Assert (@($pws | Where-Object { $_ -match '[\s"''`$,;&|<>\\/]' }).Count -eq 0) 'no characters that need quoting'
+$first = @{}; foreach ($p in $pws) { $first[$p[0]] = 1 }
+Assert ($first.Count -gt 20) 'character positions are shuffled'
+
 if ($script:fails) { Write-Host "$script:fails failure(s)" -ForegroundColor Red; exit 1 }
 Write-Host 'All unit tests passed.' -ForegroundColor Green

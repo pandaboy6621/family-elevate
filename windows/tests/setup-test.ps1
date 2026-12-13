@@ -34,7 +34,9 @@ Assert (Test-Path (Join-Path $env:ProgramFiles 'FamilyElevate\update-passkeys.ps
 $cpInproc = 'HKLM:\SOFTWARE\Classes\CLSID\{9A504CC6-B067-4022-AEB4-FB4A87E06798}\InprocServer32'
 Assert (Test-Path (Join-Path $env:ProgramFiles 'FamilyElevate\FamilyElevateCP.dll')) 'UAC prompt tile sent by the server'
 Assert (Test-Path (Join-Path $env:ProgramFiles 'FamilyElevate\set-uac-account.ps1')) 'set-uac-account.ps1 installed'
-Assert (-not (Test-Path -LiteralPath $cpInproc)) 'no admin account given (no console): tile not added, install still finished'
+Assert (Test-Path -LiteralPath $cpInproc) 'UAC prompt tile added without asking anything'
+$fa = Get-LocalUser -Name FamilyElevateAdmin -ErrorAction SilentlyContinue
+Assert ($fa -and $fa.Enabled) 'FamilyElevateAdmin account made by the installer'
 Assert (-not (Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'FamilyElevate-setup-*' -Directory -ErrorAction SilentlyContinue)) 'temporary files removed'
 
 Write-Host '== 2. used code is refused'
@@ -47,11 +49,13 @@ $c2 = CiTool @('install-code', $id, (Join-Path $env:RUNNER_TEMP 'unused.cmd'))
 Invoke-Expression $c2.command
 Assert ((ConfigDeviceId) -eq $id) 'reinstalled with the pasted command'
 Assert ((Get-ScheduledTask -TaskName $task).State -ne 'Disabled') 'agent task still enabled'
+Assert (@(Get-LocalUser | Where-Object Name -eq 'FamilyElevateAdmin').Count -eq 1) 'reinstall reuses FamilyElevateAdmin'
 
 Write-Host '== 4. uninstall'
 & (Join-Path $env:ProgramFiles 'FamilyElevate\uninstall.ps1')
 Assert (-not (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) 'uninstalled'
 Assert (-not (Test-Path -LiteralPath $cpInproc)) 'UAC prompt tile removed'
+Assert (-not (Get-LocalUser -Name FamilyElevateAdmin -ErrorAction SilentlyContinue)) 'FamilyElevateAdmin removed'
 
 if ($failures) { Write-Host "$failures setup check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'Setup tests passed' -ForegroundColor Green

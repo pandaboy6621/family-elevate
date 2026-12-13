@@ -64,8 +64,8 @@ program is elevated, and closing them at expiry closes everything the user has o
   has a **Request admin approval** choice next to the administrator accounts (under **More
   choices** if it isn't shown). They may type a reason (optional) and press Submit: no duration,
   no password. The prompt says it's waiting; once approved on the phone it continues by itself
-  and that one program starts as administrator, running as the PC's admin account (as if a parent
-  had typed their password). Nobody is added to Administrators. Denied or expired: the prompt says
+  and that one program starts as administrator, running as the hidden FamilyElevateAdmin account (as if
+  an administrator had typed their password). Nobody is added to Administrators. Denied or expired: the prompt says
   so. The approval page and Discord show these as **One action**, with no duration to pick.
 - Users can't list the queue or status folders, so each user's requests are remembered in
   `%LOCALAPPDATA%\FamilyElevate\requests.json`. The agent deletes status files after 3 days.
@@ -83,10 +83,17 @@ under `HKLM\...\Authentication\Credential Providers\{9A504CC6-B067-4022-AEB4-FB4
 - It writes a one-action (`once`) queue file *impersonating the signed-in user*, so the agent's
   usual owner check applies unchanged, and follows the status file.
 - After the agent has verified the passkey approval it marks the request `approved_once`; only
-  then does the tile read the PC's admin account (`C:\ProgramData\FamilyElevate\uac-account.bin`,
+  then does the tile read the stored account (`C:\ProgramData\FamilyElevate\uac-account.bin`,
   DPAPI machine scope, readable only by SYSTEM and Administrators) and hand it to Windows for that
   one prompt. The family member never sees or types it. The agent reports `one_action` to the
   server.
+- That account is **FamilyElevateAdmin**, made by the installer: a local administrator hidden from
+  the sign-in screen (`Winlogon\SpecialAccounts\UserList`), password never expires, users can't
+  change it. Its password is 40 random characters. Anyone who is an administrator can decrypt
+  the file (the DPAPI key belongs to the PC, not a person), and that includes the family member
+  during a timed grant and the program an approval starts. So the agent gives it a new password
+  2 minutes after each one-action approval, right after every timed grant ends, and once a day
+  (event 1010): a copied password stops working soon after. No one's own password is stored.
 - Turn it off on one PC without reinstalling: `HKLM\SOFTWARE\FamilyElevate`, DWORD
   `DisableUacTile` = 1. Remove it: re-run the installer with `-NoUacTile`, or uninstall.
 - The DLL is **not code-signed**. Windows loads it on normal PCs; with Smart App Control on

@@ -47,8 +47,10 @@ you tap **Approve** and confirm with Face ID or Touch ID, wherever you are.
 - **Rights go away on their own.** Timed grants end on schedule, even across restarts: elevated
   programs are closed, the PC is compared with a snapshot taken before the grant (new admins,
   accounts, services, scheduled tasks), and anything unusual is reported to you.
-- **One-action approvals.** From the UAC prompt, an approval finishes just that prompt as the PC's
-  own admin account (stored encrypted, readable only by SYSTEM). Nobody joins Administrators.
+- **One-action approvals.** From the UAC prompt, an approval finishes just that prompt as a hidden
+  admin account only Family Elevate uses. Its random password is encrypted, readable only by
+  SYSTEM, and changed after every use. Nobody joins Administrators, and your own password is
+  never stored.
 - **Simple setup.** Add a PC on the web page, download a one-time installer, run it. No repository
   copy, no secrets to paste. Several approvers, each limited to the PCs you choose.
 - **Small and self-hosted.** One Docker image (Node.js + SQLite, amd64 and arm64) plus Caddy for
@@ -98,8 +100,8 @@ ntfy server instead of (or as well as) Discord, see [ntfy notifications](deploy/
 **2. Register your passkey** at `https://<your host>/enroll` from home, with the enroll token.
 
 **3. Add a PC:** on the account page, **Family PCs → Add a PC**, download the installer, copy it to
-the PC and run it as an administrator. It asks once for the PC's admin account (used to finish
-approved UAC prompts), installs the agent and adds the Start Menu shortcut and the UAC option.
+the PC and run it as an administrator. It installs the agent, adds the Start Menu shortcut and the
+UAC option, and creates the hidden account that finishes approved UAC prompts. No questions.
 
 That's it: the next time something needs admin on that PC, you get a notification.
 
@@ -122,7 +124,9 @@ That's it: the next time something needs admin on that PC, you get a notificatio
   (no cookies) for 5 minutes. New users bootstrap with a one-time TOTP code that can only
   register a passkey.
 - The UAC tile only loads inside the UAC prompt (never on the sign-in or lock screen), and reads
-  the stored admin account only after a verified approval for the request it sent.
+  its account only after a verified approval for the request it sent. That account's random
+  password changes after each use, after every timed grant and daily, so one copied during a
+  grant soon stops working.
 - Everything is audited on the server and in the Windows event log, and announced on Discord and/or ntfy.
 
 Limitations worth knowing: the UAC tile DLL isn't code-signed, so Windows Smart App Control may

@@ -37,10 +37,12 @@ prints the same command. The old way still works: copy the `windows\` folder acr
   the agent, adds **Request Admin Access** to the Start Menu for everyone, adds the
   **Request admin approval** tile to the UAC prompt (skip it with `install.ps1 -NoUacTile`), and
   runs a self-test against the server.
-- For the tile it asks once for **this PC's admin account** (e.g. a parent's) and its password. Approved
-  prompts finish as that account. Change it later (or after changing that password) with
+- For the tile it creates **FamilyElevateAdmin**, a local administrator only Family Elevate uses.
+  It's hidden from the sign-in screen and has a random 40-character password that nobody knows or
+  types; the agent changes it after each use, when a timed grant ends and daily. Your own admin
+  account is never stored. If the tile stops working, repair it with
   `C:\Program Files\FamilyElevate\set-uac-account.ps1` as an administrator; `-Remove` takes the
-  tile away. Press Enter at the question to install without the tile.
+  tile and the account away.
 - Family members should use **standard** accounts. Anyone who is already an administrator can't
   request (and doesn't need to).
 - Don't paste the secret anywhere else; it lives only in `C:\ProgramData\FamilyElevate\config.json`

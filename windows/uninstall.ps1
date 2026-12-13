@@ -71,6 +71,8 @@ if ($state -and $state.PSObject.Properties.Name -contains 'reports') {
 if ($failed) { throw "$failed account(s) could not be removed from Administrators; fix that before deleting state. Nothing else was removed." }
 
 if (Get-FECredentialProviderDll) { Step 'Removing the UAC prompt tile'; Unregister-FECredentialProvider }
+Step 'Removing the FamilyElevateAdmin account'
+try { Remove-FEUacAccount } catch { Write-Warning "Could not remove FamilyElevateAdmin: $($_.Exception.Message)" }
 Remove-Item -Path 'HKLM:\SOFTWARE\FamilyElevate' -Recurse -Force -ErrorAction SilentlyContinue
 
 $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Request Admin Access.lnk'

@@ -764,7 +764,8 @@ function Initialize-FELog {
 <#
   Event IDs: 1000 start/stop, 1001 request submitted, 1002 approved + added, 1003 removed,
   1004 denied, 1005 expired, 1006 request rejected locally, 1007 elevated programs closed,
-  1008 changes made during a grant, 1009 sign-in can still elevate after removal, 1100 warning, 1200 error,
+  1008 changes made during a grant, 1009 sign-in can still elevate after removal, 1010 UAC account password changed,
+  1100 warning, 1200 error,
   1300 security (bad signature, replay, spoofed owner).
 #>
 function Write-FELog {
@@ -825,43 +826,121 @@ function Get-FECredentialProviderDll {
     try { (Get-ItemProperty -LiteralPath $inproc -ErrorAction Stop).'(default)' } catch { $null }
 }
 
-# The UAC prompt tile finishes an approved prompt as this PC's own admin account (e.g. a parent's), so
-# the family member never types a password. Its name and password are kept with DPAPI (machine
-# scope) in a file only SYSTEM and Administrators can read; the tile (SYSTEM, inside the UAC
-# prompt) decrypts it only after the agent has verified a passkey approval for that prompt.
+# The UAC prompt tile finishes an approved prompt as a dedicated local administrator,
+# FamilyElevateAdmin, that only Family Elevate uses. It is hidden from the sign-in screen and its
+# password is 40 random characters that nobody ever sees or types. The name and password are kept
+# with DPAPI (machine scope) in a file only SYSTEM and Administrators can read; the tile (SYSTEM,
+# inside the UAC prompt) decrypts it only after the agent has verified a passkey approval for
+# that prompt. The agent sets a new password shortly after every use, when a timed grant ends
+# (the family member was an administrator and could have read the file) and once a day, so a
+# copied password stops working soon after.
 $script:UacEntropy = [Text.Encoding]::UTF8.GetBytes('FamilyElevate UAC account v1')
+$script:UacAccountName = 'FamilyElevateAdmin'
+$script:UacAccountMark = 'Family Elevate: finishes approved admin prompts. Password managed automatically.'
+$script:HiddenUsersKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
 
-function Set-FEUacAccount {
-    <# Checks the account is a local administrator and the password is right, then stores both. #>
-    param(
-        [Parameter(Mandatory)][string]$User,
-        [Parameter(Mandatory)][Security.SecureString]$Password,
-        [string]$DataRoot = (Join-Path $env:ProgramData 'FamilyElevate')
-    )
-    $name = $User.Split('\')[-1].Trim()
-    if (-not $name) { throw 'Give the admin account name' }
-    $local = Get-LocalUser -Name $name -ErrorAction SilentlyContinue
-    if (-not $local) { throw "There is no local account called '$name' on this PC" }
-    if (-not $local.Enabled) { throw "The account '$name' is disabled" }
-    if (@(Get-FEAdminMemberSids) -notcontains $local.SID.Value) { throw "'$name' is not an administrator on this PC" }
-    $plain = [Runtime.InteropServices.Marshal]::PtrToStringUni([Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Password))
+function New-FERandomPassword {
+    <# 40 characters from a CSPRNG, with every character class so any complexity policy is met. #>
+    param([int]$Length = 40)
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+-.:=?@^_~')
+    $all = -join $sets
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try {
-        Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-        $ctx = New-Object DirectoryServices.AccountManagement.PrincipalContext ([DirectoryServices.AccountManagement.ContextType]::Machine)
-        try { $ok = $ctx.ValidateCredentials($name, $plain) } finally { $ctx.Dispose() }
-        if (-not $ok) { throw "That password is not right for '$name'" }
-        Add-Type -AssemblyName System.Security
-        $bytes = [Text.Encoding]::Unicode.GetBytes("$env:COMPUTERNAME`n$name`n$plain")
+        $buf = New-Object byte[] 4
+        # Unbiased integer in [0, n): rejection sampling over 32 random bits.
+        $next = {
+            param([int]$n)
+            $limit = [uint32]::MaxValue - ([uint32]::MaxValue % [uint32]$n)
+            do { $rng.GetBytes($buf); $v = [BitConverter]::ToUInt32($buf, 0) } while ($v -ge $limit)
+            [int]($v % [uint32]$n)
+        }
+        $chars = New-Object Collections.Generic.List[char]
+        foreach ($set in $sets) { $chars.Add($set[(& $next $set.Length)]) }
+        while ($chars.Count -lt $Length) { $chars.Add($all[(& $next $all.Length)]) }
+        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+            $j = & $next ($i + 1)
+            $t = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $t
+        }
+        -join $chars
+    } finally { $rng.Dispose() }
+}
+
+function Save-FEUacSecret {
+    <# Encrypts "COMPUTER`nuser`npassword" for the tile and replaces the account file atomically. #>
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Plain, [Parameter(Mandatory)][string]$DataRoot)
+    Add-Type -AssemblyName System.Security
+    $bytes = [Text.Encoding]::Unicode.GetBytes("$env:COMPUTERNAME`n$Name`n$Plain")
+    try {
         $blob = [Security.Cryptography.ProtectedData]::Protect($bytes, $script:UacEntropy, [Security.Cryptography.DataProtectionScope]::LocalMachine)
-        [Array]::Clear($bytes, 0, $bytes.Length)
-    } finally { $plain = $null }
+    } finally { [Array]::Clear($bytes, 0, $bytes.Length) }
     $path = (Get-FEPaths -DataRoot $DataRoot).UacAccount
     $tmp = "$path.tmp"
-    [IO.File]::WriteAllBytes($tmp, $blob)
+    # Locked down before any bytes go in.
+    [IO.File]::WriteAllBytes($tmp, [byte[]]@())
     Set-FEExactAcl -Path $tmp -Rules (Get-FEDataRules)
+    [IO.File]::WriteAllBytes($tmp, $blob)
     Move-Item -LiteralPath $tmp -Destination $path -Force
     Set-FEExactAcl -Path $path -Rules (Get-FEDataRules)
-    $name
+}
+
+function Get-FEUacUser {
+    <# The dedicated account, or $null. Throws if an account of that name exists that we didn't make. #>
+    $u = Get-LocalUser -Name $script:UacAccountName -ErrorAction SilentlyContinue
+    if ($u -and $u.Description -ne $script:UacAccountMark) {
+        throw "A local account called $($script:UacAccountName) already exists and wasn't made by Family Elevate; rename or remove it first"
+    }
+    $u
+}
+
+function Update-FEUacPassword {
+    <# Gives the dedicated account a new random password and stores it for the tile. #>
+    param([string]$DataRoot = (Join-Path $env:ProgramData 'FamilyElevate'))
+    $u = Get-FEUacUser
+    if (-not $u) { throw "The $($script:UacAccountName) account doesn't exist (run set-uac-account.ps1)" }
+    $plain = New-FERandomPassword
+    try {
+        ([adsi]"WinNT://./$($script:UacAccountName),user").SetPassword($plain)
+        Save-FEUacSecret -Name $script:UacAccountName -Plain $plain -DataRoot $DataRoot
+    } finally { $plain = $null }
+}
+
+function Initialize-FEUacAccount {
+    <#
+      Creates (or repairs) FamilyElevateAdmin: a local administrator hidden from the sign-in
+      screen, with a random password stored for the tile. Returns COMPUTER\FamilyElevateAdmin.
+    #>
+    param([string]$DataRoot = (Join-Path $env:ProgramData 'FamilyElevate'))
+    $name = $script:UacAccountName
+    $u = Get-FEUacUser
+    if (-not $u) {
+        $tmp = ConvertTo-SecureString (New-FERandomPassword) -AsPlainText -Force
+        $u = New-LocalUser -Name $name -Password $tmp -Description $script:UacAccountMark -FullName 'Family Elevate' `
+            -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires
+    }
+    if (-not $u.Enabled) { Enable-LocalUser -Name $name }
+    Set-LocalUser -Name $name -PasswordNeverExpires $true -UserMayChangePassword $false -AccountNeverExpires
+    if (-not (Test-FEIsAdmin $u.SID.Value)) { Add-FEAdmin $u.SID.Value }
+    # Not on the sign-in screen or in the UAC prompt's account list.
+    if (-not (Test-Path -LiteralPath $script:HiddenUsersKey)) { New-Item -Path $script:HiddenUsersKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $script:HiddenUsersKey -Name $name -Value 0 -PropertyType DWord -Force | Out-Null
+    Update-FEUacPassword -DataRoot $DataRoot
+    "$env:COMPUTERNAME\$name"
+}
+
+function Remove-FEUacAccount {
+    <# Deletes the stored password, the dedicated account, its profile and the sign-in screen entry. #>
+    param([string]$DataRoot = (Join-Path $env:ProgramData 'FamilyElevate'))
+    $path = (Get-FEPaths -DataRoot $DataRoot).UacAccount
+    Remove-Item -LiteralPath $path, "$path.tmp" -Force -ErrorAction SilentlyContinue
+    $u = $null
+    try { $u = Get-FEUacUser } catch { return }   # not ours: leave it alone
+    if ($u) {
+        $sid = $u.SID.Value
+        Remove-LocalUser -Name $script:UacAccountName
+        Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.Loaded } | Remove-CimInstance -ErrorAction SilentlyContinue
+    }
+    Remove-ItemProperty -LiteralPath $script:HiddenUsersKey -Name $script:UacAccountName -ErrorAction SilentlyContinue
 }
 
 function Get-FEUacAccountName {

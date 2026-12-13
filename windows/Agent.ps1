@@ -15,6 +15,8 @@
     6. Clean up: close programs the user still has running as administrator, compare the machine
                 with a snapshot taken just before the grant (admins, accounts, tasks, services,
                 agent files), and report both to the server, retrying until it arrives.
+    7. Rotate:  give the UAC prompt tile's FamilyElevateAdmin account a new random password
+                shortly after each one-action approval, as soon as a timed grant ends, and daily.
   Users who were admins at install time are protected and never added or removed.
 
   -Once runs a single iteration (tests). ASCII-only file: Windows PowerShell 5.1 reads it as ANSI.
@@ -40,6 +42,15 @@ $ReportRetrySeconds = 30
 $ReportGiveUpSeconds = 7 * 24 * 3600
 # Our own clock, not the server's: a decision must arrive within this long of asking.
 $LocalDecisionDeadlineSeconds = 13 * 60
+# FamilyElevateAdmin's password changes this long after a one-action approval (the UAC prompt
+# uses it within seconds), right after a timed grant ends, and at least this often.
+$RotateAfterOnceSeconds = 120
+$RotateEverySeconds = 24 * 3600
+$RotateRetrySeconds = 300
+try {
+    $o = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\FamilyElevate' -Name RotateAfterOnceSeconds -ErrorAction Stop).RotateAfterOnceSeconds
+    if ([int]$o -ge 5) { $RotateAfterOnceSeconds = [int]$o }   # tests use a short delay
+} catch { }
 
 # ------------------------------------------------------------------ single instance
 
@@ -61,7 +72,7 @@ try {
 
     # -------------------------------------------------------------- state
 
-    function New-State { [pscustomobject]@{ version = 1; pending = @(); elevations = @(); nonces = @(); reports = @(); counters = @() } }
+    function New-State { [pscustomobject]@{ version = 1; pending = @(); elevations = @(); nonces = @(); reports = @(); counters = @(); uac_rotate_utc = 0; uac_rotated_utc = 0 } }
 
     function Load-State {
         try {
@@ -73,6 +84,9 @@ try {
             $s = $null
         }
         if ($null -eq $s) { return New-State }
+        foreach ($k in 'uac_rotate_utc', 'uac_rotated_utc') {
+            if ($s.PSObject.Properties.Name -notcontains $k) { $s | Add-Member -NotePropertyName $k -NotePropertyValue 0 -Force }
+        }
         foreach ($k in 'pending', 'elevations', 'nonces', 'reports', 'counters') {
             if ($s.PSObject.Properties.Name -notcontains $k -or $null -eq $s.$k) {
                 $s | Add-Member -NotePropertyName $k -NotePropertyValue @() -Force
@@ -137,6 +151,8 @@ try {
             }
             $why = if ($Startup) { ' (on agent start)' } else { '' }
             Write-FELog "Removed $($e.user) from Administrators: time up$why. Request $($e.request_id)" -EventId 1003
+            # As an administrator they could have read the UAC tile's stored password.
+            Request-UacRotate $now
             Complete-Grant $e $(if ($Startup) { 'on agent start' } else { 'time up' })
         }
         $script:State.elevations = @($keep)
@@ -411,6 +427,8 @@ try {
         Save-State
         Write-FELog "Approved: one admin action for $($p.user) through the UAC prompt (request $($p.request_id))" -EventId 1002
         Write-Status $p.client_ref $p.sid @{ state = 'approved_once'; user = $p.user; request_id = $p.request_id }
+        Request-UacRotate ((Get-FEUnixTime) + $RotateAfterOnceSeconds)
+        Save-State
         Add-Report $p.request_id (New-FEGrantReport -RequestId $p.request_id -Outcome one_action -Detail 'UAC prompt finished as the admin account')
     }
 
@@ -445,6 +463,39 @@ try {
         Write-Status $p.client_ref $p.sid @{ state = 'active'; user = $p.user; request_id = $p.request_id; minutes = [int]$Minutes; expires_utc = $e.expires_utc }
     }
 
+    # -------------------------------------------------------------- 7. rotate the UAC account password
+
+    function Request-UacRotate {
+        <# Schedules a password change at $At (the earliest request wins). #>
+        param([long]$At)
+        $cur = [long]$script:State.uac_rotate_utc
+        if ($cur -eq 0 -or $At -lt $cur) { $script:State.uac_rotate_utc = $At }
+    }
+
+    function Invoke-UacRotate {
+        if (-not (Test-Path -LiteralPath $Paths.UacAccount)) { return }
+        $now = Get-FEUnixTime
+        $due = [long]$script:State.uac_rotate_utc
+        $daily = ($now - [long]$script:State.uac_rotated_utc) -ge $RotateEverySeconds
+        if (-not $daily -and ($due -eq 0 -or $now -lt $due)) { return }
+        # Not while the tile is about to use it: an approved prompt finishes within seconds.
+        $recent = @(Get-ChildItem -LiteralPath $Paths.Status -File -Filter '*.json' -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-15) })
+        foreach ($f in $recent) {
+            try { if ((Read-FEJson $f.FullName).state -eq 'approved_once') { return } } catch { }
+        }
+        try {
+            Update-FEUacPassword -DataRoot $DataRoot
+            $script:State.uac_rotate_utc = 0
+            $script:State.uac_rotated_utc = $now
+            Write-FELog 'Changed the FamilyElevateAdmin password' -EventId 1010
+        } catch {
+            $script:State.uac_rotate_utc = $now + $RotateRetrySeconds
+            Write-FELog "Could not change the FamilyElevateAdmin password: $($_.Exception.Message)" -Level Error -EventId 1200
+        }
+        Save-State
+    }
+
     # -------------------------------------------------------------- main
 
     # Status files are only for the user's window and notifier; drop ones nobody needs any more.
@@ -467,6 +518,7 @@ try {
             Invoke-Pending
             Invoke-Expiry
             Send-Reports
+            Invoke-UacRotate
             if ((Get-FEUnixTime) -ge $script:NextStatusSweep) { Clear-OldStatus }
         } catch {
             Write-FELog "Loop error: $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)" -Level Error -EventId 1200
