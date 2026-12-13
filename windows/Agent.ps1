@@ -475,6 +475,11 @@ try {
     function Invoke-UacRotate {
         if (-not (Test-Path -LiteralPath $Paths.UacAccount)) { return }
         $now = Get-FEUnixTime
+        if ([long]$script:State.uac_rotated_utc -eq 0) {
+            # First run after install: install.ps1 has just set a fresh password.
+            $script:State.uac_rotated_utc = $now
+            Save-State
+        }
         $due = [long]$script:State.uac_rotate_utc
         $daily = ($now - [long]$script:State.uac_rotated_utc) -ge $RotateEverySeconds
         if (-not $daily -and ($due -eq 0 -or $now -lt $due)) { return }

@@ -283,7 +283,7 @@ try {
     New-LocalUser -Name fe-sneaky -NoPassword | Out-Null
     Add-LocalGroupMember -SID 'S-1-5-32-544' -Member fe-sneaky
 
-    # The first daily change happens right after install; after it, note the password in use.
+    # The agent starts its daily schedule from install; note the password in use during the grant.
     Assert (Wait-Until { [long](Get-AgentState).uac_rotated_utc -gt 0 } 20) 'agent manages the FamilyElevateAdmin password'
     $sGrant = Get-StoredUacSecret
     Assert (Wait-Until { -not (Test-FEIsAdmin $testSid) } 80) 'removed by the running agent after 1 minute'
