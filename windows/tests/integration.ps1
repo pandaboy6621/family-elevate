@@ -352,6 +352,14 @@ try {
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name DisableUacTile -Value 1 -Type DWord
     Assert ((Gate).credui -eq $E_NOTIMPL) 'DisableUacTile=1 turns the tile off'
     Remove-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name DisableUacTile
+    $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $before = (Get-ItemProperty $policy).ConsentPromptBehaviorAdmin
+    Assert ((Gate).autologon -eq $false) 'the tile waits for Submit normally'
+    & (Join-Path $Paths.Install 'unattended-mode.ps1') -On
+    Assert ((Gate).autologon -eq $true) 'unattended mode: the tile sends its request by itself'
+    Assert ((Get-ItemProperty $policy).ConsentPromptBehaviorAdmin -eq 1) 'unattended mode: administrators get the same prompt'
+    & (Join-Path $Paths.Install 'unattended-mode.ps1') -Off
+    Assert ((Gate).autologon -eq $false -and (Get-ItemProperty $policy).ConsentPromptBehaviorAdmin -eq $before) 'unattended mode off: Windows setting restored'
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name CpTestCredFile -Value (Join-Path $work 'missing.bin') -Type String
     Assert ((Gate).credui -eq $E_NOTIMPL) 'no stored admin account: tile off'
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\FamilyElevate' -Name CpTestCredFile -Value $credCopy -Type String

@@ -14,6 +14,24 @@
   1008 changes during a grant, 1009 a sign-in can still elevate after removal, 1300 security).
 - Uninstall: `& "C:\Program Files\FamilyElevate\uninstall.ps1"` removes any temporary admin first.
 
+### Check-in and updates
+
+About once an hour (and at start) the agent posts its version to `/api/checkin`. If the server runs
+a different signed release, the answer has that release's `agent-manifest.json` (version and SHA-256
+of every agent file) and its signature. The agent:
+
+1. checks the ECDSA P-256 signature against `update-key.json`, pinned at install. The private key is
+   a GitHub Actions secret the server never has, so **a compromised server can't push code to a
+   PC**; it can only hold updates back. A bad signature is logged as event 1300;
+2. accepts only a higher version, so an old release with a known hole can't be put back;
+3. waits until no request or grant is in progress, downloads the files into a SYSTEM-only folder,
+   and checks every hash and that every script parses;
+4. copies them in (putting the old ones back if that fails), logs event 1011 and exits. The task's
+   1-minute watchdog starts the new version.
+
+Updates replace files only. A release that changes the scheduled task, the folders' permissions or
+the tile's registration still needs the installer.
+
 ### When a grant ends
 
 Removing someone from Administrators doesn't affect programs they already started "as
@@ -94,6 +112,12 @@ under `HKLM\...\Authentication\Credential Providers\{9A504CC6-B067-4022-AEB4-FB4
   during a timed grant and the program an approval starts. So the agent gives it a new password
   2 minutes after each one-action approval, right after every timed grant ends, and once a day
   (event 1010): a copied password stops working soon after. No one's own password is stored.
+- **Unattended mode** (`UnattendedMode` = 1 under `HKLM\SOFTWARE\FamilyElevate`, set by
+  `unattended-mode.ps1`): the tile makes itself the default and submits once when the prompt opens.
+  The script also sets the Windows policy `ConsentPromptBehaviorAdmin` to 1 so administrators get a
+  credential prompt, and puts the old value back when turned off or uninstalled. The agent then
+  accepts one-action requests from administrators. A new prompt cancels the request of one that was
+  closed.
 - Turn it off on one PC without reinstalling: `HKLM\SOFTWARE\FamilyElevate`, DWORD
   `DisableUacTile` = 1. Remove it: re-run the installer with `-NoUacTile`, or uninstall.
 - The DLL is **not code-signed**. Windows loads it on normal PCs; with Smart App Control on

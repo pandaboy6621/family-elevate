@@ -56,8 +56,9 @@ foreach ($k in 'device_id', 'device_secret', 'passkeys', 'files') {
 }
 
 $expected = 'install.ps1', 'FamilyElevate.Common.psm1', 'FamilyElevate.User.psm1', 'Agent.ps1', 'Notifier.ps1',
-    'RequestAdmin.ps1', 'RequestAdmin.vbs', 'uninstall.ps1', 'update-passkeys.ps1', 'set-uac-account.ps1'
-$optional = @('FamilyElevateCP.dll')   # the UAC prompt tile
+    'RequestAdmin.ps1', 'RequestAdmin.vbs', 'uninstall.ps1', 'update-passkeys.ps1', 'set-uac-account.ps1',
+    'unattended-mode.ps1', 'update-key.json'
+$optional = @('FamilyElevateCP.dll', 'agent-manifest.json', 'agent-manifest.sig')   # the UAC prompt tile; a release's signed file list
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('FamilyElevate-setup-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 try {

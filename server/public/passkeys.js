@@ -238,6 +238,9 @@
     a.devices.forEach(function (d) {
       var state = d.install_expires_at ? " · waiting for install (code valid until " + fmtMs(d.install_expires_at) + ")"
         : d.installed_at ? " · installed " + fmt(d.installed_at) : "";
+      if (d.agent_version && d.agent_version !== "0.0.0") state += " · agent " + d.agent_version;
+      if (d.unattended) state += " · unattended mode";
+      if (d.last_seen_at) state += " · last check-in " + fmtMs(d.last_seen_at * 1000);
       pcs.appendChild(pcItem(d.name, "Added " + fmt(d.created_at) + state + " · approvers: " + (d.approvers.join(", ") || "none"), d, d));
     });
     if (a.devices.length === 0) pcs.appendChild(el("li", { class: "meta", text: "No PCs yet. Add one below." }));

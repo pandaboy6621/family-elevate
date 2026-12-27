@@ -33,8 +33,10 @@ COPY --from=build --chown=root:root /app/package.json ./
 # The Windows agent, served to PCs at install (/agent/setup.ps1, /agent/claim). It lives in the
 # repository's windows/ folder: build with  --build-context agent=../windows
 COPY --from=agent --chown=root:root setup.ps1 install.ps1 FamilyElevate.Common.psm1 FamilyElevate.User.psm1 \
-     Agent.ps1 Notifier.ps1 RequestAdmin.ps1 RequestAdmin.vbs uninstall.ps1 update-passkeys.ps1 set-uac-account.ps1 ./agent/
-# The UAC prompt tile, built by CI on Windows into credprov/bin (empty apart from .gitkeep otherwise).
+     Agent.ps1 Notifier.ps1 RequestAdmin.ps1 RequestAdmin.vbs uninstall.ps1 update-passkeys.ps1 set-uac-account.ps1 \
+     unattended-mode.ps1 update-key.json ./agent/
+# Built by CI into credprov/bin (empty apart from .gitkeep otherwise): the UAC prompt tile and, in
+# releases, the signed update manifest.
 COPY --from=agent --chown=root:root credprov/bin/ ./agent/
 # `docker exec elevate elevate <command>` runs the admin CLI.
 RUN printf '#!/bin/sh\nexec node /app/dist/cli.js "$@"\n' > /usr/local/bin/elevate \

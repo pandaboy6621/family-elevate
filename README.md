@@ -51,6 +51,10 @@ you tap **Approve** and confirm with Face ID or Touch ID, wherever you are.
   admin account only Family Elevate uses. Its random password is encrypted, readable only by
   SYSTEM, and changed after every use. Nobody joins Administrators, and your own password is
   never stored.
+- **Unattended mode.** Optionally, every UAC prompt on a PC sends its request by itself, for
+  administrators too. You approve from wherever you are.
+- **PCs update themselves.** The agent checks in hourly and installs new releases, but only ones
+  signed with a key the server doesn't have.
 - **Simple setup.** Add a PC on the web page, download a one-time installer, run it. No repository
   copy, no secrets to paste. Several approvers, each limited to the PCs you choose.
 - **Small and self-hosted.** One Docker image (Node.js + SQLite, amd64 and arm64) plus Caddy for

@@ -3,11 +3,12 @@ import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyServerOptions } from "fastify";
 import { claimInstall, loadAgent, type AgentBundle } from "./agent.js";
+import { checkInSchema, recordCheckIn, type CheckIn } from "./checkin.js";
 import type { DB } from "./db.js";
 import { deviceAuth } from "./deviceAuth.js";
 import { approvalPage, enrollPage, notFoundPage } from "./pages.js";
 import { recordReport, reportSchema, type GrantReport } from "./reports.js";
-import { createRequest, getRequestForDevice, toDeviceView } from "./requests.js";
+import { cancelRequest, createRequest, getRequestForDevice, toDeviceView } from "./requests.js";
 import {
   checkSession,
   createDevice,
@@ -286,6 +287,21 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       const row = REQUEST_ID_RE.test(id) ? getRequestForDevice(db, nowMs(), id, req.device!.id) : undefined;
       if (!row) return reply.code(404).send({ error: "not_found" });
       return toDeviceView(row);
+    });
+
+    api.post<{ Params: { id: string } }>("/api/requests/:id/cancel", async (req, reply) => {
+      const { id } = req.params;
+      const ok = REQUEST_ID_RE.test(id) && cancelRequest(db, nowMs(), id, req.device!.id, req.ip);
+      return ok ? { ok: true } : reply.code(404).send({ error: "not_found" });
+    });
+
+    // ── Check-in and agent updates ──
+    api.post<{ Body: CheckIn }>("/api/checkin", { schema: checkInSchema }, async (req) =>
+      recordCheckIn(db, nowMs(), req.device!, req.body, agent, req.ip),
+    );
+    api.get<{ Params: { name: string } }>("/api/agent/files/:name", async (req, reply) => {
+      const f = agent.files.find((x) => x.name === req.params.name);
+      return f ?? reply.code(404).send({ error: "not_found" });
     });
 
     api.post<{ Params: { id: string }; Body: GrantReport }>(
