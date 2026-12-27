@@ -44,12 +44,32 @@ prints the same command. The old way still works: copy the `windows\` folder acr
   `C:\Program Files\FamilyElevate\set-uac-account.ps1` as an administrator; `-Remove` takes the
   tile and the account away.
 - Family members should use **standard** accounts. Anyone who is already an administrator can't
-  request (and doesn't need to).
+  request (and doesn't need to), except from the UAC prompt in [unattended mode](#unattended-mode).
 - Don't paste the secret anywhere else; it lives only in `C:\ProgramData\FamilyElevate\config.json`
   (SYSTEM + Administrators). If it leaks, revoke the device and add it again.
 
 Re-running the installer (or `install.ps1`) upgrades the files and keeps state, the protected-admin list (unless
 `-ResetProtectedAdmins`) and the pinned passkeys (unless `-Passkeys` is given).
+
+### Unattended mode
+
+For a PC where every admin prompt should come to your phone without anyone pressing Submit. On the
+PC, as an administrator:
+
+```powershell
+& "C:\Program Files\FamilyElevate\unattended-mode.ps1" -On     # -Off to undo; neither shows the state
+```
+
+- The UAC prompt picks **Request admin approval** and sends the request as soon as it opens. You
+  still approve each one with your passkey. The prompt has to stay open until you do.
+- **Administrators** get this prompt too, instead of Yes/No, and Windows stops elevating its own
+  settings silently. An approved program runs as FamilyElevateAdmin, so anything it installs "for
+  this user only" lands in that account. Typing your own administrator password in the prompt
+  still works, e.g. when the server is down.
+- The request says who asked and "Sent automatically (unattended mode)", not which program: Windows
+  doesn't tell the tile. If you didn't expect it, deny it.
+- The limit of 10 requests an hour per PC still applies.
+- Family PCs on the account page shows which PCs have it on.
 
 ### Remove a PC
 
@@ -121,8 +141,27 @@ home/VPN-only page and a passkey: undo it and check the audit log.
   published for every release (`ghcr.io/pandaboy6621/family-elevate-server:<version>`) and
   `:latest` follows `main`. Database migrations run on start. Update the server before the PCs
   when both change.
-- **PCs**: on the account page, **New install code** for the PC, then run the installer again on
-  it. It upgrades the files and keeps state and settings (the PC gets a new device secret).
+- **PCs** update themselves. Each one checks in about once an hour; when the server runs a newer
+  signed release, the PC checks the signature, installs it (never during a request or a grant) and
+  restarts the agent within a minute. Family PCs shows each PC's version and last check-in.
+  This needs the one-time setup below, and only covers release images (`v*` tags), not `:latest`
+  builds of `main`.
+- **By hand** (PCs from before 1.2.0, once, or a replaced update key): on the account page, **New
+  install code** for the PC, then run the installer again on it. It upgrades the files and keeps
+  state and settings (the PC gets a new device secret).
+
+#### Set up automatic updates (once)
+
+From a copy of the repository, signed in to `gh`:
+
+```bash
+node server/scripts/update-key.mjs | gh secret set UPDATE_SIGNING_KEY
+git add windows/update-key.json && git commit -m "Add the agent update key"
+```
+
+The private key goes straight into the GitHub secret; PCs pin the public half when they're
+installed. Then tag a release, update the server and reinstall each PC one last time. Anyone who
+can change that secret or push a release tag can run code on every PC, so protect the GitHub account.
 
 ## Recovery
 

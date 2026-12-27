@@ -9,6 +9,10 @@
 // which finishes this one UAC prompt. Nobody is added to Administrators; the user never types or
 // sees a password.
 //
+// Unattended mode (HKLM\SOFTWARE\FamilyElevate\UnattendedMode = 1, see unattended-mode.ps1): the
+// tile selects itself and sends the request once as soon as the prompt opens, without anyone
+// pressing Submit. Everything after that, the passkey approval included, is the same.
+//
 // Safety limits:
 //   - Only the CPUS_CREDUI scenario, and only inside consent.exe (the UAC prompt). The Windows
 //     sign-in and lock screens, and other programs' password prompts, never show this tile.
@@ -369,12 +373,13 @@ class Credential : public ICredentialProviderCredential {
 public:
     explicit Credential(Provider* p) : _provider(p) { DllAddRef(); }
 
-    void Init(const std::wstring& user, const std::wstring& domain) {
+    void Init(const std::wstring& user, const std::wstring& domain, bool unattended) {
         _user = user;
         _domain = domain;
         _text[FI_LABEL] = kFields[FI_LABEL].label;
         _text[FI_INFO] = L"Signed in as " + domain + L"\\" + user +
-                         L". Press Submit to ask your family admin, who approves it on their phone. Then this window continues by itself.";
+                         (unattended ? L". Unattended mode: this prompt asks your family admin by itself. Once approved on their phone, it continues." :
+                         L". Press Submit to ask your family admin, who approves it on their phone. Then this window continues by itself.");
         _text[FI_STATUS] = L"";
     }
     void Detach() { _provider = nullptr; }
@@ -421,10 +426,7 @@ public:
         _events = nullptr;
         return S_OK;
     }
-    IFACEMETHODIMP SetSelected(BOOL* autoLogon) override {
-        *autoLogon = _approved ? TRUE : FALSE;
-        return S_OK;
-    }
+    IFACEMETHODIMP SetSelected(BOOL* autoLogon) override;
     IFACEMETHODIMP SetDeselected() override { return S_OK; }
     IFACEMETHODIMP GetFieldState(DWORD id, CREDENTIAL_PROVIDER_FIELD_STATE* s, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* i) override {
         if (id >= FI_NUM || !s || !i) return E_INVALIDARG;
@@ -536,7 +538,8 @@ public:
         if (_cred) return S_OK;
         _cred = new (std::nothrow) Credential(this);
         if (!_cred) return E_OUTOFMEMORY;
-        _cred->Init(r.user, r.domain);
+        _auto = RegDword(L"UnattendedMode") == 1;
+        _cred->Init(r.user, r.domain, _auto);
         return S_OK;
     }
     IFACEMETHODIMP SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION*) override { return E_NOTIMPL; }
@@ -595,6 +598,9 @@ public:
             *autoLogon = TRUE;
         } else if (ph == PH_FAILED) {
             _cred->OnFailed(why);
+        } else if (AutoDue()) {
+            *def = 0;  // the host selects the tile and asks it for a credential, which sends the request
+            *autoLogon = TRUE;
         }
         return S_OK;
     }
@@ -604,6 +610,10 @@ public:
         *out = _cred;
         return S_OK;
     }
+
+    /** Unattended mode, and this prompt hasn't sent its request yet. Only once: a denial isn't asked again. */
+    bool AutoDue() const { return _auto && !_autoSent; }
+    void AutoDone() { _autoSent = true; }
 
     /** Polls the agent's status file for the request until it's decided. */
     void StartWatch(const std::wstring& ref, long long created) {
@@ -701,7 +711,13 @@ private:
     std::wstring _ref, _why;
     long long _created = 0;
     Phase _phase = PH_IDLE;
+    bool _auto = false, _autoSent = false;  // UI thread only
 };
+
+IFACEMETHODIMP Credential::SetSelected(BOOL* autoLogon) {
+    *autoLogon = (_approved || (_provider && !_waiting && _provider->AutoDue())) ? TRUE : FALSE;
+    return S_OK;
+}
 
 IFACEMETHODIMP Credential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE* resp, CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* cs,
                                             PWSTR* statusText, CREDENTIAL_PROVIDER_STATUS_ICON* icon) {
@@ -733,6 +749,10 @@ IFACEMETHODIMP Credential::GetSerialization(CREDENTIAL_PROVIDER_GET_SERIALIZATIO
     }
 
     std::wstring reason = Trim(_reason);
+    if (_provider && _provider->AutoDue()) {
+        _provider->AutoDone();
+        if (reason.empty()) reason = L"Sent automatically (unattended mode)";
+    }
     Requester r;
     std::wstring ref;
     long long created = 0;

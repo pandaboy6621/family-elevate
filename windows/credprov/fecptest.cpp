@@ -3,7 +3,8 @@
 // tile hands back. Works only when HKLM\SOFTWARE\FamilyElevate\CpTestMode = 1 (set by the test).
 //
 //   fecptest.exe gate <dll> <result.json>
-//       Which usage scenarios the provider accepts (only CPUS_CREDUI may be).
+//       Which usage scenarios the provider accepts (only CPUS_CREDUI may be), and whether the tile
+//       selects and submits itself when the prompt opens (unattended mode).
 //   fecptest.exe flow <dll> <result.json> <reason> <expected-admin-password> <timeout-seconds>
 //       The whole request: run it as the requesting (standard) user. The expected password is only
 //       compared with what the tile hands Windows.
@@ -135,6 +136,12 @@ static int Gate(const wchar_t* dll, const wchar_t* result) {
         HRESULT hr = CreateProvider(dll, &p);
         if (SUCCEEDED(hr)) {
             hr = p->SetUsageScenario(a.cpus, 0);
+            if (SUCCEEDED(hr)) {
+                DWORD count = 0, def = 0;
+                BOOL autoLogon = FALSE;
+                p->GetCredentialCount(&count, &def, &autoLogon);
+                j.Bool("autologon", autoLogon && def == 0);
+            }
             p->Release();
         }
         j.Hr(a.name, hr);

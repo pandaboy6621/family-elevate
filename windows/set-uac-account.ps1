@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'FamilyElevate.Common.psm1') -Force
 $Paths = Get-FEPaths
 if ($Remove) {
+    Disable-FEUnattended   # it needs the tile
     Unregister-FECredentialProvider
     Remove-FEUacAccount
     Write-Host 'UAC prompt tile removed, and the FamilyElevateAdmin account and its stored password deleted.' -ForegroundColor Green

@@ -138,6 +138,18 @@ export function getRequestForDevice(db: DB, nowMs: number, id: string, deviceId:
     .get(id, deviceId);
 }
 
+/**
+ * The PC no longer needs an answer (that UAC prompt was closed and a new one opened). Shown as
+ * expired: it stops counting as pending and its approval link stops working.
+ */
+export function cancelRequest(db: DB, nowMs: number, id: string, deviceId: string, ip?: string): boolean {
+  const done = db.prepare("UPDATE requests SET status = 'expired' WHERE id = ? AND device_id = ? AND status = 'pending'").run(id, deviceId).changes === 1;
+  if (!done) return false;
+  audit(db, nowMs, { event: "request.cancelled", deviceId, requestId: id, ip });
+  emitRequest({ db, type: "expired", requestId: id });
+  return true;
+}
+
 /** What the agent sees. The signed decision block appears only once decided. */
 export function toDeviceView(r: RequestRow) {
   const base = {

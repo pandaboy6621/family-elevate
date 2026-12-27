@@ -33,10 +33,22 @@ export const AGENT_FILES = [
   "uninstall.ps1",
   "update-passkeys.ps1",
   "set-uac-account.ps1",
+  "unattended-mode.ps1",
+  "update-key.json",
 ] as const;
 
 /** Sent when present: the UAC prompt tile, built by CI on Windows (windows/credprov/bin in a checkout). */
 export const OPTIONAL_AGENT_FILES = ["FamilyElevateCP.dll"] as const;
+
+/** The release's signed file list (scripts/sign-agent.ts). Only in images built from a release tag. */
+export const MANIFEST_FILE = "agent-manifest.json";
+export const SIGNATURE_FILE = "agent-manifest.sig";
+
+export interface AgentUpdate {
+  version: string;
+  manifest: string; // base64, the exact signed bytes
+  signature: string; // base64url, ECDSA P-256 / SHA-256 (DER)
+}
 
 export interface AgentFile {
   name: string;
@@ -47,6 +59,8 @@ export interface AgentFile {
 export interface AgentBundle {
   setup: Buffer;
   files: AgentFile[];
+  /** What PCs may update themselves to, or null when this build isn't a signed release. */
+  update: AgentUpdate | null;
 }
 
 /** The Windows agent: /app/agent in the image, ../windows in the repository. */
@@ -64,14 +78,36 @@ export function loadAgent(dir = process.env.AGENT_DIR): AgentBundle {
   };
   const files = AGENT_FILES.map((name) => file(name, `${root}/${name}`));
   for (const name of OPTIONAL_AGENT_FILES) {
-    const path = [`${root}/${name}`, `${root}/credprov/bin/${name}`].find((p) => existsSync(p));
+    const path = findBuilt(root, name);
     if (path) files.push(file(name, path));
     else if (!warnedMissing.has(name)) {
       warnedMissing.add(name);
       console.warn(`${name} not found next to the agent files: PCs set up now get no UAC prompt tile`);
     }
   }
-  return { setup: readFileSync(`${root}/setup.ps1`), files };
+  const update = loadUpdate(root, files);
+  // Installed with the rest, so the PC knows which version it has.
+  if (update) for (const name of [MANIFEST_FILE, SIGNATURE_FILE]) files.push(file(name, findBuilt(root, name)!));
+  return { setup: readFileSync(`${root}/setup.ps1`), files, update };
+}
+
+/** Build output: next to the scripts in the image, in credprov/bin in a checkout. */
+function findBuilt(root: string, name: string): string | undefined {
+  return [`${root}/${name}`, `${root}/credprov/bin/${name}`].find((p) => existsSync(p));
+}
+
+function loadUpdate(root: string, files: AgentFile[]): AgentUpdate | null {
+  const m = findBuilt(root, MANIFEST_FILE);
+  const s = findBuilt(root, SIGNATURE_FILE);
+  if (!m || !s) return null;
+  const raw = readFileSync(m);
+  const list = (fs: { name: string; sha256: string }[]) => fs.map((f) => `${f.name}:${f.sha256}`).sort().join();
+  const parsed = JSON.parse(raw.toString("utf8")) as { version: string; files: { name: string; sha256: string }[] };
+  if (list(parsed.files) !== list(files)) {
+    console.warn("The signed agent manifest doesn't match the agent files: PCs won't be offered this update");
+    return null;
+  }
+  return { version: parsed.version, manifest: raw.toString("base64"), signature: readFileSync(s, "utf8").trim() };
 }
 
 function hashCode(code: string): string {

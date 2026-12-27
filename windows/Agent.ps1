@@ -17,6 +17,9 @@
                 agent files), and report both to the server, retrying until it arrives.
     7. Rotate:  give the UAC prompt tile's FamilyElevateAdmin account a new random password
                 shortly after each one-action approval, as soon as a timed grant ends, and daily.
+    8. Check in: about once an hour, tell the server this PC's agent version. If a newer release is
+                offered and its signature matches the update key pinned at install, copy it in and
+                exit; the task's 1-minute watchdog starts the new version.
   Users who were admins at install time are protected and never added or removed.
 
   -Once runs a single iteration (tests). ASCII-only file: Windows PowerShell 5.1 reads it as ANSI.
@@ -47,6 +50,8 @@ $LocalDecisionDeadlineSeconds = 13 * 60
 $RotateAfterOnceSeconds = 120
 $RotateEverySeconds = 24 * 3600
 $RotateRetrySeconds = 300
+$CheckInSeconds = 3600
+$CheckInRetrySeconds = 900
 try {
     $o = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\FamilyElevate' -Name RotateAfterOnceSeconds -ErrorAction Stop).RotateAfterOnceSeconds
     if ([int]$o -ge 5) { $RotateAfterOnceSeconds = [int]$o }   # tests use a short delay
@@ -292,7 +297,11 @@ try {
                 if ($reason.Length -lt 10 -or $reason.Length -gt 500) { Reject-Local $clientRef $ownerSid "Request from $user rejected: reason must be 10-500 characters"; continue }
                 if ($minutes -lt 1 -or $minutes -gt 60) { Reject-Local $clientRef $ownerSid "Request from $user rejected: duration must be 1-60 minutes"; continue }
             }
-            if ($Protected -contains $ownerSid -or (Test-FEIsAdmin $ownerSid)) { Reject-Local $clientRef $ownerSid "$user is already an administrator"; continue }
+            # In unattended mode administrators ask through the UAC prompt too.
+            $adminMayAsk = $once -and (Test-FEUnattended)
+            if (-not $adminMayAsk -and ($Protected -contains $ownerSid -or (Test-FEIsAdmin $ownerSid))) { Reject-Local $clientRef $ownerSid "$user is already an administrator"; continue }
+            # A new UAC prompt means the one an earlier one-action request waited for was closed.
+            if ($once) { Stop-OldOnce $ownerSid }
             if (@($script:State.pending | Where-Object { $_.sid -eq $ownerSid }).Count -gt 0) { Reject-Local $clientRef $ownerSid "$user already has a request waiting"; continue }
             if (@($script:State.elevations | Where-Object { $_.sid -eq $ownerSid }).Count -gt 0) { Reject-Local $clientRef $ownerSid "$user already has admin access right now"; continue }
 
@@ -305,6 +314,14 @@ try {
             Save-State
             Write-Status $clientRef $ownerSid @{ state = 'submitting'; user = $user; minutes = $minutes }
             Submit-Request $p
+        }
+    }
+
+    function Stop-OldOnce {
+        param([string]$Sid)
+        foreach ($p in @($script:State.pending | Where-Object { $_.sid -eq $Sid -and (Test-FEOnce $_) })) {
+            if ($p.request_id) { [void](Invoke-FEApi -Config $Config -Method POST -Path "/api/requests/$($p.request_id)/cancel" -Body @{}) }
+            Drop-Pending $p 'expired' 'Replaced by a newer admin prompt.' 1005
         }
     }
 
@@ -501,6 +518,46 @@ try {
         Save-State
     }
 
+    # -------------------------------------------------------------- 8. check in and update
+
+    $AgentVersion = Get-FEAgentVersion -InstallDir $PSScriptRoot
+    $script:NextCheckIn = 0
+    $script:Updated = $false
+
+    function Invoke-CheckIn {
+        $now = Get-FEUnixTime
+        if ($now -lt $script:NextCheckIn) { return }
+        $script:NextCheckIn = $now + $CheckInRetrySeconds
+        $r = Invoke-FEApi -Config $Config -Method POST -Path '/api/checkin' -Body @{ agent_version = $AgentVersion; unattended = [bool](Test-FEUnattended) }
+        if ($r.Status -ne 200) { return }   # offline, or a server from before check-ins
+        $script:NextCheckIn = $now + $CheckInSeconds
+        if (-not (Test-FEHasProp $r.Data 'update') -or $null -eq $r.Data.update) { return }
+
+        $u = Test-FEUpdate -Update $r.Data.update -Key (Get-FEUpdateKey -InstallDir $PSScriptRoot) -Current $AgentVersion
+        if (-not $u.Ok) {
+            if ($u.Reason -eq 'not_newer') { return }
+            $id = if ($u.Reason -eq 'bad_signature') { 1300 } else { 1100 }
+            Write-FELog "Ignored an agent update from the server ($($u.Reason))" -Level Warning -EventId $id
+            return
+        }
+        # Never in the middle of a request or a grant.
+        if (@($script:State.pending).Count -or @($script:State.elevations).Count) { $script:NextCheckIn = $now + 120; return }
+        $fetch = {
+            param($name)
+            $f = Invoke-FEApi -Config $Config -Method GET -Path "/api/agent/files/$name" -TimeoutSec 60
+            if ($f.Status -ne 200) { throw "downloading $name failed (HTTP $($f.Status))" }
+            , [Convert]::FromBase64String([string]$f.Data.data)
+        }
+        try {
+            Install-FEUpdate -Checked $u -Signature ([string]$r.Data.update.signature) -Fetch $fetch -StageDir $Paths.Update -InstallDir $PSScriptRoot
+        } catch {
+            Write-FELog "Agent update to $($u.Version) failed, still on ${AgentVersion}: $($_.Exception.Message)" -Level Error -EventId 1200
+            return
+        }
+        Write-FELog "Agent updated from $AgentVersion to $($u.Version); restarting within a minute" -EventId 1011
+        $script:Updated = $true
+    }
+
     # -------------------------------------------------------------- main
 
     # Status files are only for the user's window and notifier; drop ones nobody needs any more.
@@ -513,7 +570,7 @@ try {
         $script:NextStatusSweep = (Get-FEUnixTime) + 3600
     }
 
-    Write-FELog "Agent started (device $($Config.DeviceId), server $($Config.ServerUrl))" -EventId 1000
+    Write-FELog "Agent $AgentVersion started (device $($Config.DeviceId), server $($Config.ServerUrl))" -EventId 1000
     Invoke-Expiry -Startup
     Clear-OldStatus
 
@@ -524,12 +581,13 @@ try {
             Invoke-Expiry
             Send-Reports
             Invoke-UacRotate
+            Invoke-CheckIn
             if ((Get-FEUnixTime) -ge $script:NextStatusSweep) { Clear-OldStatus }
         } catch {
             Write-FELog "Loop error: $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)" -Level Error -EventId 1200
         }
-        if (-not $Once) { Start-Sleep -Seconds 2 }
-    } while (-not $Once)
+        if (-not $Once -and -not $script:Updated) { Start-Sleep -Seconds 2 }
+    } while (-not $Once -and -not $script:Updated)
 } finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()

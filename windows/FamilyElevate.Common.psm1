@@ -26,6 +26,7 @@ function Get-FEPaths {
         State   = Join-Path $DataRoot 'state.json'
         Baselines = Join-Path $DataRoot 'baselines'
         UacAccount = Join-Path $DataRoot 'uac-account.bin'   # the admin account the UAC prompt tile finishes as
+        Update  = Join-Path $DataRoot 'update'       # where a new agent version is checked before it's copied in
         Install = Join-Path $env:ProgramFiles 'FamilyElevate'
     }
 }
@@ -765,6 +766,7 @@ function Initialize-FELog {
   Event IDs: 1000 start/stop, 1001 request submitted, 1002 approved + added, 1003 removed,
   1004 denied, 1005 expired, 1006 request rejected locally, 1007 elevated programs closed,
   1008 changes made during a grant, 1009 sign-in can still elevate after removal, 1010 UAC account password changed,
+  1011 agent updated,
   1100 warning, 1200 error,
   1300 security (bad signature, replay, spoofed owner).
 #>
@@ -965,6 +967,158 @@ function Copy-FELockedFile {
     $old = '{0}.{1}.old' -f $Destination, [guid]::NewGuid().ToString('N')
     Move-Item -LiteralPath $Destination -Destination $old -Force
     Copy-Item -LiteralPath $Source -Destination $Destination -Force
+}
+
+# ---------------------------------------------------------------- unattended mode
+
+# HKLM\SOFTWARE\FamilyElevate, DWORD UnattendedMode = 1: the tile sends its request as soon as a
+# UAC prompt opens. ConsentPromptBehaviorAdmin = 1 makes Windows show administrators that same
+# prompt (credentials, on the secure desktop) instead of Yes/No; the old value is put back later.
+$script:FeKey = 'HKLM:\SOFTWARE\FamilyElevate'
+$script:UacPolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+
+function Get-FERegValue {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
+    try { (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
+}
+
+function Test-FEUnattended {
+    param([string]$FeKey = $script:FeKey)
+    (Get-FERegValue $FeKey 'UnattendedMode') -eq 1
+}
+
+function Enable-FEUnattended {
+    param([string]$FeKey = $script:FeKey, [string]$PolicyKey = $script:UacPolicyKey)
+    if (-not (Test-Path -LiteralPath $FeKey)) { New-Item -Path $FeKey -Force | Out-Null }
+    if (-not (Test-FEUnattended -FeKey $FeKey)) {
+        $prev = Get-FERegValue $PolicyKey 'ConsentPromptBehaviorAdmin'
+        if ($null -eq $prev) { $prev = 5 }   # the Windows default
+        Set-ItemProperty -LiteralPath $FeKey -Name PreviousAdminPrompt -Value ([int]$prev) -Type DWord
+    }
+    Set-ItemProperty -LiteralPath $FeKey -Name UnattendedMode -Value 1 -Type DWord
+    Set-ItemProperty -LiteralPath $PolicyKey -Name ConsentPromptBehaviorAdmin -Value 1 -Type DWord
+}
+
+function Disable-FEUnattended {
+    <# Does nothing when it's off. Leaves the Windows setting alone if someone has changed it since. #>
+    param([string]$FeKey = $script:FeKey, [string]$PolicyKey = $script:UacPolicyKey)
+    if (-not (Test-FEUnattended -FeKey $FeKey)) { return }
+    $prev = Get-FERegValue $FeKey 'PreviousAdminPrompt'
+    if ($null -ne $prev -and (Get-FERegValue $PolicyKey 'ConsentPromptBehaviorAdmin') -eq 1) {
+        Set-ItemProperty -LiteralPath $PolicyKey -Name ConsentPromptBehaviorAdmin -Value ([int]$prev) -Type DWord
+    }
+    Remove-ItemProperty -LiteralPath $FeKey -Name UnattendedMode, PreviousAdminPrompt -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------- agent updates
+
+<#
+  A release's agent files are listed in agent-manifest.json (version, SHA-256 of each file), signed
+  in CI with a key the server never has. The public half, update-key.json, is pinned at install and
+  only a signed update can change it. So the server passes updates on but can't make one.
+#>
+function ConvertTo-FEVersion {
+    param([AllowNull()][string]$Text)
+    if ($Text -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}$') { return $null }
+    [version]$Text
+}
+
+function Get-FEAgentVersion {
+    <# The installed release, or 0.0.0 for a build that isn't a signed release. #>
+    param([string]$InstallDir = (Get-FEPaths).Install)
+    try { $v = [string](Read-FEJson (Join-Path $InstallDir 'agent-manifest.json')).version } catch { $v = '' }
+    if (ConvertTo-FEVersion $v) { $v } else { '0.0.0' }
+}
+
+function Get-FEUpdateKey {
+    param([string]$InstallDir = (Get-FEPaths).Install)
+    try { $k = Read-FEJson (Join-Path $InstallDir 'update-key.json') } catch { return $null }
+    if ((Test-FEHasProp $k 'x') -and (Test-FEHasProp $k 'y') -and $k.x -and $k.y) { $k } else { $null }
+}
+
+function Test-FEUpdate {
+    <#
+      Checks an offered update: signature by the pinned key, then a newer version (never the same
+      or an older one), then the file list. Returns { Ok, Reason, Version, Files, ManifestBytes }.
+    #>
+    param([Parameter(Mandatory)]$Update, [AllowNull()]$Key, [Parameter(Mandatory)][string]$Current)
+    $fail = { param($r) [pscustomobject]@{ Ok = $false; Reason = $r; Version = $null; Files = @(); ManifestBytes = $null } }
+    if ($null -eq $Key) { return & $fail 'no_update_key' }
+    try {
+        $bytes = [Convert]::FromBase64String([string]$Update.manifest)
+        Initialize-FEEc
+        $ok = [FamilyElevate.EcVerify]::VerifyP256((ConvertFrom-FEBase64Url ([string]$Key.x)), (ConvertFrom-FEBase64Url ([string]$Key.y)),
+            $bytes, (ConvertFrom-FEBase64Url ([string]$Update.signature)))
+    } catch { return & $fail 'malformed' }
+    if (-not $ok) { return & $fail 'bad_signature' }
+    try { $m = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json; $files = @($m.files); $new = ConvertTo-FEVersion ([string]$m.version) }
+    catch { return & $fail 'malformed' }
+    if ($null -eq $new) { return & $fail 'malformed' }
+    if ($new -le (ConvertTo-FEVersion $Current)) { return & $fail 'not_newer' }
+    foreach ($f in $files) {
+        if ([string]$f.name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' -or [string]$f.sha256 -cnotmatch '^[0-9a-f]{64}$') { return & $fail 'malformed' }
+    }
+    foreach ($n in 'Agent.ps1', 'FamilyElevate.Common.psm1', 'update-key.json') {
+        if (@($files | ForEach-Object { $_.name }) -cnotcontains $n) { return & $fail 'incomplete' }
+    }
+    [pscustomobject]@{ Ok = $true; Reason = $null; Version = [string]$m.version; Files = $files; ManifestBytes = $bytes }
+}
+
+function Install-FEUpdate {
+    <#
+      Puts a downloaded update in place. Everything is staged and checked first (SHA-256 against
+      the signed list, scripts must parse); if copying fails half-way the old files are put back.
+      $Fetch: script block, file name -> bytes. New files get the install folder's permissions.
+    #>
+    param(
+        [Parameter(Mandatory)]$Checked,          # from Test-FEUpdate
+        [Parameter(Mandatory)][string]$Signature,
+        [Parameter(Mandatory)][scriptblock]$Fetch,
+        [Parameter(Mandatory)][string]$StageDir,  # inside the data folder: SYSTEM and Administrators only
+        [Parameter(Mandatory)][string]$InstallDir
+    )
+    if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force }
+    $new = Join-Path $StageDir 'new'; $old = Join-Path $StageDir 'old'
+    New-Item -ItemType Directory -Path $new, $old -Force | Out-Null
+    try {
+        foreach ($f in $Checked.Files) {
+            if ($f.name -eq 'install.ps1') { continue }   # not kept on the PC
+            $bytes = [byte[]](& $Fetch $f.name)
+            if ((Get-FESha256Hex $bytes) -cne $f.sha256) { throw "$($f.name) doesn't match the signed list" }
+            $p = Join-Path $new $f.name
+            [IO.File]::WriteAllBytes($p, $bytes)
+            if ($f.name -match '\.psm?1$') {
+                $errs = $null
+                [void][Management.Automation.Language.Parser]::ParseFile($p, [ref]$null, [ref]$errs)
+                if (@($errs).Count) { throw "$($f.name) doesn't parse: $(@($errs)[0].Message)" }
+            }
+        }
+        # The manifest goes last: until then the PC still counts as the old version.
+        [IO.File]::WriteAllBytes((Join-Path $new 'agent-manifest.sig'), [Text.Encoding]::ASCII.GetBytes($Signature))
+        [IO.File]::WriteAllBytes((Join-Path $new 'agent-manifest.json'), $Checked.ManifestBytes)
+        $names = @(Get-ChildItem -LiteralPath $new -File | ForEach-Object { $_.Name } | Where-Object { $_ -ne 'agent-manifest.json' }) + 'agent-manifest.json'
+
+        $added = @()
+        foreach ($n in $names) {
+            $cur = Join-Path $InstallDir $n
+            if (Test-Path -LiteralPath $cur) { Copy-Item -LiteralPath $cur -Destination $old } else { $added += $n }
+        }
+        try {
+            $copied = @()
+            foreach ($n in $names) { Copy-FELockedFile -Source (Join-Path $new $n) -Destination (Join-Path $InstallDir $n); $copied += $n }
+        } catch {
+            # Each on its own, so one stubborn file doesn't keep the rest from going back.
+            $why = $_
+            foreach ($n in $names) {
+                $dst = Join-Path $InstallDir $n
+                try {
+                    if ($added -contains $n) { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue }
+                    elseif ($copied -contains $n -or -not (Test-Path -LiteralPath $dst)) { Copy-FELockedFile -Source (Join-Path $old $n) -Destination $dst }
+                } catch { Write-FELog "Could not put back ${n}: $($_.Exception.Message)" -Level Error -EventId 1200 }
+            }
+            throw $why
+        }
+    } finally { Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Export-ModuleMember -Function *-FE* -Variable AdminsSid, UsersSid, SystemSid

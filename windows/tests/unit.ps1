@@ -320,5 +320,62 @@ Assert (@($pws | Where-Object { $_ -match '[\s"''`$,;&|<>\\/]' }).Count -eq 0) '
 $first = @{}; foreach ($p in $pws) { $first[$p[0]] = 1 }
 Assert ($first.Count -gt 20) 'character positions are shuffled'
 
+# ---- signed agent updates (vector signed by Node with a throwaway key, like scripts/sign-agent.ts)
+$updKey = [pscustomobject]@{ x = 'aC1EPk2-ibIjuHV06fvGxpjgbWYiLye3Kb_5EoLAO-s'; y = '_hZseF4fAM-AxjoyuE5_2CEtsTattOhoAw1ULjOHL1Q' }
+$upd = [pscustomobject]@{
+    manifest = 'eyJ2ZXJzaW9uIjoiMS4yLjAiLCJmaWxlcyI6W3sibmFtZSI6IkFnZW50LnBzMSIsInNoYTI1NiI6ImNlOGMxZjMyMmQyYTJhOTRlOWRjOGE2M2Q4YmQ1NDg1Nzg3YmM2YjBlYzU0ZjRhZWE3NDYzNjc1ZmNhYzFjMTcifSx7Im5hbWUiOiJGYW1pbHlFbGV2YXRlLkNvbW1vbi5wc20xIiwic2hhMjU2IjoiZTc3ODczYmNjMDk2NmJlNmFlNzA2MjYyOGZiMGExYmUzY2NjYWQ3NTFhNDRiNTA1YzdkZmQxOGJjYTkzYmIzZCJ9LHsibmFtZSI6InVwZGF0ZS1rZXkuanNvbiIsInNoYTI1NiI6IjUwY2RlMzQyMTc2NTZlYzQ3NmIzYmE3OGNlMDU1NzZlYjUxMjA3OTQ3Y2RkZjU3OTA1YjEwMzIzNjdhYzk5NjgifSx7Im5hbWUiOiJpbnN0YWxsLnBzMSIsInNoYTI1NiI6Ijc4NjYwMmY2YWFhOWRmZDUwMmMwMDM4YjNhNTc2NjNjMTdiMGE1ZGViZWNlNmUwNDVmZTZkZDkzZTVlNTZiZmUifSx7Im5hbWUiOiJuZXctZmlsZS5wczEiLCJzaGEyNTYiOiI1ZGVjNTgzNDNmMWYxMDdkMGM0MWVmNTViNTE4ZmIyZDhjMGRlYmYwODZhNjVmOTBlY2NhMDgxODNiMGRjZTM5In1dfQ=='
+    signature = 'MEUCID-C7tnKk3LWH4JMG35e3_3sUUJeyreZSpEmtoJ21TZIAiEA8wktuKiE5GCxW2_0jmtJQ7tnCUIY065JfUoHnPAfmiI'
+}
+$updFiles = @{ 'Agent.ps1' = "'agent two'`n"; 'FamilyElevate.Common.psm1' = "function Get-Two { 2 }`n"; 'update-key.json' = '{"x":"k","y":"k"}' + "`n"; 'install.ps1' = "'installer'`n"; 'new-file.ps1' = "'new'`n" }
+$u = Test-FEUpdate -Update $upd -Key $updKey -Current '1.1.0'
+Assert ($u.Ok -and $u.Version -eq '1.2.0' -and $u.Files.Count -eq 5) "signed newer update accepted ($($u.Reason))"
+Assert ((Test-FEUpdate -Update $upd -Key $updKey -Current '0.0.0').Ok) 'unsigned build may update to a release'
+Assert ((Test-FEUpdate -Update $upd -Key $updKey -Current '1.2.0').Reason -eq 'not_newer') 'same version ignored'
+Assert ((Test-FEUpdate -Update $upd -Key $updKey -Current '1.10.0').Reason -eq 'not_newer') 'downgrade refused (1.10 is newer than 1.2)'
+Assert ((Test-FEUpdate -Update $upd -Key $null -Current '1.1.0').Reason -eq 'no_update_key') 'no pinned key, no updates'
+$otherKey = [pscustomobject]@{ x = $updKey.y; y = $updKey.x }
+Assert ((Test-FEUpdate -Update $upd -Key $otherKey -Current '1.1.0').Reason -eq 'bad_signature') 'update signed by another key refused'
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($upd.manifest)).Replace('1.2.0', '1.3.0')
+$forged = [pscustomobject]@{ manifest = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)); signature = $upd.signature }
+Assert ((Test-FEUpdate -Update $forged -Key $updKey -Current '1.1.0').Reason -eq 'bad_signature') 'edited manifest refused'
+Assert ((Test-FEUpdate -Update ([pscustomobject]@{ manifest = 'x'; signature = 'y' }) -Key $updKey -Current '1.1.0').Reason -eq 'malformed') 'garbage refused'
+
+$root = Join-Path ([IO.Path]::GetTempPath()) ('fe-upd-' + [guid]::NewGuid().ToString('N'))
+$inst = Join-Path $root 'install'; $stage = Join-Path $root 'update'
+New-Item -ItemType Directory -Path $inst -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $inst 'Agent.ps1'), 'old agent')
+Assert ((Get-FEAgentVersion -InstallDir $inst) -eq '0.0.0') 'no manifest: version 0.0.0'
+$good = { param($n) , [Text.Encoding]::UTF8.GetBytes($updFiles[$n]) }
+$bad = { param($n) $t = $updFiles[$n]; if ($n -eq 'new-file.ps1') { $t = 'evil' }; , [Text.Encoding]::UTF8.GetBytes($t) }
+$threw = $false; try { Install-FEUpdate -Checked $u -Signature $upd.signature -Fetch $bad -StageDir $stage -InstallDir $inst } catch { $threw = $_.Exception.Message -like '*signed list*' }
+Assert ($threw -and [IO.File]::ReadAllText((Join-Path $inst 'Agent.ps1')) -eq 'old agent' -and @(Get-ChildItem $inst).Count -eq 1) 'a swapped file stops the update before anything changes'
+# One target can't be written (it's open): everything goes back.
+[IO.File]::WriteAllText((Join-Path $inst 'update-key.json'), 'old key')
+$lock = [IO.File]::Open((Join-Path $inst 'update-key.json'), 'Open', 'Read', 'Read')
+$threw = $false; try { Install-FEUpdate -Checked $u -Signature $upd.signature -Fetch $good -StageDir $stage -InstallDir $inst } catch { $threw = $true } finally { $lock.Dispose() }
+Assert ($threw -and [IO.File]::ReadAllText((Join-Path $inst 'Agent.ps1')) -eq 'old agent' -and (Get-FEAgentVersion -InstallDir $inst) -eq '0.0.0' -and -not (Test-Path (Join-Path $inst 'new-file.ps1'))) 'failed copy rolls back'
+Install-FEUpdate -Checked $u -Signature $upd.signature -Fetch $good -StageDir $stage -InstallDir $inst
+Assert ([IO.File]::ReadAllText((Join-Path $inst 'Agent.ps1')) -eq $updFiles['Agent.ps1'] -and (Test-Path (Join-Path $inst 'new-file.ps1'))) 'update copied in, new files included'
+Assert ((Get-FEAgentVersion -InstallDir $inst) -eq '1.2.0' -and -not (Test-Path (Join-Path $inst 'install.ps1')) -and -not (Test-Path $stage)) 'version recorded, staging folder removed'
+Remove-Item -LiteralPath $root -Recurse -Force
+
+# ---- unattended mode (on throwaway registry keys)
+$rk = 'HKCU:\Software\FamilyElevateUnitTest'
+Remove-Item -Path $rk -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -Path "$rk\Policy" -Force | Out-Null
+$ua = @{ FeKey = "$rk\FE"; PolicyKey = "$rk\Policy" }
+function AdminPrompt { (Get-ItemProperty "$rk\Policy").ConsentPromptBehaviorAdmin }
+Set-ItemProperty "$rk\Policy" -Name ConsentPromptBehaviorAdmin -Value 2 -Type DWord
+Assert (-not (Test-FEUnattended -FeKey $ua.FeKey)) 'unattended mode off by default'
+Enable-FEUnattended @ua; Enable-FEUnattended @ua
+Assert ((Test-FEUnattended -FeKey $ua.FeKey) -and (AdminPrompt) -eq 1) 'on: administrators get the credential prompt'
+Disable-FEUnattended @ua
+Assert (-not (Test-FEUnattended -FeKey $ua.FeKey) -and (AdminPrompt) -eq 2) 'off: previous Windows setting restored (also after turning it on twice)'
+Enable-FEUnattended @ua
+Set-ItemProperty "$rk\Policy" -Name ConsentPromptBehaviorAdmin -Value 3 -Type DWord
+Disable-FEUnattended @ua
+Assert ((AdminPrompt) -eq 3) "off: someone else's later change is kept"
+Remove-Item -Path $rk -Recurse -Force
+
 if ($script:fails) { Write-Host "$script:fails failure(s)" -ForegroundColor Red; exit 1 }
 Write-Host 'All unit tests passed.' -ForegroundColor Green

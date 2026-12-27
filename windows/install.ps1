@@ -73,7 +73,10 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
 
 Step "Copying files to $($Paths.Install)"
 New-Item -ItemType Directory -Path $Paths.Install -Force | Out-Null
-foreach ($f in 'FamilyElevate.Common.psm1', 'Agent.ps1', 'uninstall.ps1', 'update-passkeys.ps1', 'set-uac-account.ps1', 'FamilyElevate.User.psm1', 'RequestAdmin.ps1', 'RequestAdmin.vbs', 'Notifier.ps1') {
+# Gone unless this build is a signed release (then it says which one).
+Remove-Item -Path (Join-Path $Paths.Install 'agent-manifest.*') -Force -ErrorAction SilentlyContinue
+foreach ($f in 'FamilyElevate.Common.psm1', 'Agent.ps1', 'uninstall.ps1', 'update-passkeys.ps1', 'set-uac-account.ps1', 'FamilyElevate.User.psm1', 'RequestAdmin.ps1', 'RequestAdmin.vbs', 'Notifier.ps1',
+    'unattended-mode.ps1', 'update-key.json', 'agent-manifest.json', 'agent-manifest.sig') {
     $p = Join-Path $src $f
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $Paths.Install -Force }
 }
@@ -212,6 +215,7 @@ if (Test-Path -LiteralPath $ui) {
 # ------------------------------------------------------------------ UAC prompt tile
 
 if ($NoUacTile) {
+    Disable-FEUnattended   # it needs the tile
     if (Get-FECredentialProviderDll) { Step 'Removing the UAC prompt tile (-NoUacTile)'; Unregister-FECredentialProvider }
     Remove-FEUacAccount
 } elseif (Test-Path -LiteralPath $cpDll) {
@@ -224,6 +228,7 @@ if ($NoUacTile) {
         Step 'Adding "Request admin approval" to the UAC prompt'
         Register-FECredentialProvider -DllPath $cpDll
     } catch {
+        Disable-FEUnattended
         if (Get-FECredentialProviderDll) { Unregister-FECredentialProvider }
         Remove-Item -LiteralPath $Paths.UacAccount -Force -ErrorAction SilentlyContinue
         Write-Warning "The UAC prompt tile was not added: $($_.Exception.Message). The Start Menu shortcut still works."

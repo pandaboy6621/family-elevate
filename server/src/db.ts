@@ -167,6 +167,12 @@ const MIGRATIONS: string[] = [
   -- account; nobody is added to Administrators.
   ALTER TABLE requests ADD COLUMN once INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  -- From the agent's hourly check-in.
+  ALTER TABLE devices ADD COLUMN last_seen_at INTEGER;            -- unix s
+  ALTER TABLE devices ADD COLUMN agent_version TEXT;
+  ALTER TABLE devices ADD COLUMN unattended INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function openDb(path: string): DB {
@@ -216,6 +222,9 @@ export interface DeviceRow {
   created_at: number;
   revoked: number;
   installed_at: number | null;
+  last_seen_at: number | null;
+  agent_version: string | null;
+  unattended: number;
 }
 
 export interface PasskeyRow {
